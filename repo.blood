@@ -1,0 +1,39 @@
+/// Finding a repository on disk and opening everything in it.
+namespace strata
+
+pub fn git_dir(at: str) -> str needs { std.sys.Fs } fails { Bad } {
+    for tail in ["/.git", ""] {
+        let dir: str = "$at$tail"
+        if std.sys.Fs.exists("$dir/objects") ?? false { return dir }
+    }
+    fail Bad.Repo
+}
+
+pub fn Maps.open(dir: str) -> Maps needs { std.sys.Fs } fails { Bad, std.sys.IoError } {
+    let names: Vec<str> = Vec.new<str>()
+    for e in std.sys.Fs.list("$dir/objects/pack")? {
+        if e.name.ends_with(".pack") {
+            names.push(e.name[0u64..e.name.len() - 5u64].clone())
+        }
+    }
+    names.sort()
+    let all: Vec<std.ReadMap> = Vec.new_linear<std.ReadMap>()
+    errdefer Maps.close(Maps { all: move all })
+    for n in names {
+        all.push_linear(std.sys.Fs.mmap_ro_os(std.path.OsPath.from_str("$dir/objects/pack/$n.idx"))?)
+        all.push_linear(std.sys.Fs.mmap_ro_os(std.path.OsPath.from_str("$dir/objects/pack/$n.pack"))?)
+    }
+    Maps { all: move all }
+}
+
+pub fn Store.over(maps: Maps) -> Store fails { Bad } {
+    let packs: Vec<Pack> = Vec.new<Pack>()
+    let total: u64 = 0u64
+    for i in 0u64..maps.all.len() / 2u64 {
+        let p = Pack.over(maps.all[i * 2u64].view_of(), maps.all[i * 2u64 + 1u64].view_of(), total)?
+        total += p.count
+        packs.push(move p)
+    }
+    if total >= NONE.to_u64() { fail Bad.TooBig }
+    Store { packs: move packs, count: total }
+}

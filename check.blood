@@ -1,0 +1,44 @@
+/// Rebuilds every object and compares its hash with its name.
+namespace strata
+
+@derive(Copy)
+pub struct Checked { pub objects: u64, pub bytes: u64, pub wrong: u64 }
+
+priv fn check_some(s: Store, next: std.sync.Atomic<u64>) -> Checked {
+    let r = Reader.new(100_000_000u64)
+    let body: Vec<u8> = Vec.new<u8>()
+    let framed: std.bytes.Bytes = std.bytes.Bytes.with_capacity(65536u64)
+    let sum = Checked { objects: 0u64, bytes: 0u64, wrong: 0u64 }
+    loop {
+        let from: u64 = next.fetch_add(256u64, std.sync.Ordering.Relaxed)
+        if from >= s.count { break }
+        for n in from..std.num.min<u64>(s.count, from + 256u64) {
+            let kind: u8 = r.read(s, n.to_u32(), mut body) ?? 0u8
+            let name: str = match kind { 1u8 => "commit", 2u8 => "tree", 3u8 => "blob", 4u8 => "tag", _ => "" }
+            framed.clear()
+            framed.push_str("$name ${body.len()}")
+            framed.push_byte(0u8)
+            framed.push_bytes(body.view_of())
+            let got: [u8; 20] = std.crypto.sha1(framed.view_of())
+            sum.objects += 1u64
+            sum.bytes += body.len()
+            if !std.bytes.eq(got, s.oid(n.to_u32())) { sum.wrong += 1u64 }
+        }
+    }
+    sum
+}
+
+priv fn check_wide(left: u64, s: Store, next: std.sync.Atomic<u64>) -> Checked needs { std.tasks.Tasks } {
+    if left == 0u64 { return check_some(s, next) }
+    scope {
+        let t: std.tasks.Task<Checked, std.tasks.NoError> = fork { check_some(s, next) }
+        let a: Checked = check_wide(left - 1u64, s, next)
+        let b: Checked = std.tasks.Task.join_ok(move t)
+        Checked { objects: a.objects + b.objects, bytes: a.bytes + b.bytes, wrong: a.wrong + b.wrong }
+    }
+}
+
+pub fn check(s: Store) -> Checked needs { std.tasks.Tasks } {
+    let next = std.sync.Atomic.new(0u64)
+    check_wide(std.tasks.Tasks.width() - 1u64, s, next)
+}

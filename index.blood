@@ -1,0 +1,201 @@
+/// The index file: the commit graph, then blocks of posting lists.
+///
+/// A document is a run of changed files in one commit. For each trigram a block lists the
+/// documents whose changed lines contain it.
+namespace strata
+
+pub const MAGIC: u64 = 0x3130_4154_4152_5453u64
+priv const DOC_FILES: u64 = 64u64
+priv const DOC_GRAMS: u64 = 24_576u64
+priv const BLOCK_ENTRIES: u64 = 12_000_000u64
+
+/// A block being filled. Entry `i` is `grams[i]`, and `ends` says which document it is in.
+priv struct Block { grams: Vec<u32>, ends: Vec<u32>, docs: Vec<u32> }
+
+priv fn Block.new() -> Block { Block { grams: Vec.new<u32>(), ends: Vec.new<u32>(), docs: Vec.new<u32>() } }
+
+priv fn Block.close(mut b: Block, mut bag: Bag, commit: u64, from: u64, to: u64) {
+    b.docs.push(commit.to_u32())
+    b.docs.push(from.to_u32())
+    b.docs.push(to.to_u32())
+    b.grams.append_copy(bag.all)
+    b.ends.push(b.grams.len().to_u32())
+    bag.clear()
+}
+
+pub fn push_varint(mut out: std.bytes.Bytes, v: u32) {
+    let x: u32 = v
+    while x >= 128u32 {
+        out.push_byte((x & 127u32).to_u8() | 128u8)
+        x = x >> 7u32
+    }
+    out.push_byte(x.to_u8())
+}
+
+/// The Rice parameter for `count` documents out of `docs`: about log2 of the usual gap.
+pub fn rice(count: u64, docs: u64) -> u64 {
+    let gap: u64 = docs * 7u64 / (count * 10u64)
+    let k: u64 = 0u64
+    while gap > 1u64 {
+        gap = gap >> 1u64
+        k += 1u64
+    }
+    k
+}
+
+/// Packs a rising list: its length, then each gap as a unary part and `k` plain bits.
+pub fn push_list(mut out: std.bytes.Bytes, list: [u32], docs: u64) {
+    push_varint(mut out, list.len.to_u32())
+    let k: u64 = rice(list.len, docs)
+    let low: u64 = (1u64 << k) - 1u64
+    let acc: u64 = 0u64
+    let held: u64 = 0u64
+    let want: u32 = 0u32
+    for d in list {
+        let gap: u64 = (d - want).to_u64()
+        want = d + 1u32
+        let q: u64 = gap >> k
+        while q >= 32u64 {
+            q -= 32u64
+            held += 32u64
+            while held >= 8u64 { out.push_byte((acc & 255u64).to_u8()); acc = acc >> 8u64; held -= 8u64 }
+        }
+        acc |= 1u64 << (held + q)
+        held += q + 1u64
+        while held >= 8u64 { out.push_byte((acc & 255u64).to_u8()); acc = acc >> 8u64; held -= 8u64 }
+        acc |= (gap & low) << held
+        held += k
+        while held >= 8u64 { out.push_byte((acc & 255u64).to_u8()); acc = acc >> 8u64; held -= 8u64 }
+    }
+    if held > 0u64 { out.push_byte((acc & 255u64).to_u8()) }
+}
+
+/// Sorts entries by trigram, keeping document order, and packs them.
+/// Layout: document count, directory size, list size, the document table, then for each run of
+/// 64 grams where its directory entries and its lists start, then the directory (the byte
+/// length of every gram's list, zero for none), then the lists.
+priv fn Block.pack(mut b: Block) -> std.bytes.Bytes {
+    let n: u64 = b.grams.len()
+    let docs: Vec<u32> = Vec.with_capacity<u32>(n)
+    let at: u32 = 0u32
+    for k in 0u64..b.ends.len() {
+        while at < b.ends[k] { docs.push(k.to_u32()); at += 1u32 }
+    }
+    let grams: Vec<u32> = Vec.filled<u32>(n, 0u32)
+    let other: Vec<u32> = Vec.filled<u32>(n, 0u32)
+    for pass in 0u32..2u32 {
+        let shift: u32 = pass * 9u32
+        let count: Vec<u32> = Vec.filled<u32>(513u64, 0u32)
+        for g in b.grams { count[((g >> shift) & 511u32).to_u64() + 1u64] += 1u32 }
+        for i in 0u64..512u64 { count[i + 1u64] += count[i] }
+        for i in 0u64..n {
+            let k: u64 = ((b.grams[i] >> shift) & 511u32).to_u64()
+            let to: u64 = count[k].to_u64()
+            count[k] += 1u32
+            grams[to] = b.grams[i]
+            other[to] = docs[i]
+        }
+        std.mem.swap(mut b.grams, mut grams)
+        std.mem.swap(mut docs, mut other)
+    }
+    let lists: std.bytes.Bytes = std.bytes.Bytes.with_capacity(n + 1024u64)
+    let dir: std.bytes.Bytes = std.bytes.Bytes.with_capacity(GRAMS * 2u64)
+    let runs: Vec<u32> = Vec.with_capacity<u32>(GRAMS / 32u64)
+    let i: u64 = 0u64
+    for g in 0u32..GRAMS.to_u32() {
+        if (g & 63u32) == 0u32 {
+            runs.push(dir.len().to_u32())
+            runs.push(lists.len().to_u32())
+        }
+        let from: u64 = i
+        while i < n && b.grams[i] == g { i += 1u64 }
+        let start: u64 = lists.len()
+        if i > from { push_list(mut lists, docs.view_of()[from..i], b.ends.len()) }
+        push_varint(mut dir, (lists.len() - start).to_u32())
+    }
+    // Room for a reader to load eight bytes at the very end.
+    for _k in 0u64..8u64 { lists.push_byte(0u8) }
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(64u64 + b.docs.len() * 4u64 + runs.len() * 4u64 + dir.len() + lists.len())
+    out.push_u32_le(b.ends.len().to_u32())
+    out.push_u32_le(dir.len().to_u32())
+    out.push_u32_le(lists.len().to_u32())
+    for x in b.docs { out.push_u32_le(x) }
+    for x in runs { out.push_u32_le(x) }
+    out.push_bytes(dir.view_of())
+    out.push_bytes(lists.view_of())
+    while (out.len() & 7u64) != 0u64 { out.push_byte(0u8) }
+    out
+}
+
+priv fn index_some(s: Store, h: History, next: std.sync.Atomic<u64>) -> Vec<std.bytes.Bytes> fails { Bad } {
+    let r = Reader.new(96_000_000u64)
+    let c = Changes.new()
+    let a: Vec<u8> = Vec.new<u8>()
+    let b: Vec<u8> = Vec.new<u8>()
+    let bag = Bag.new()
+    let differ = Differ.new()
+    let block = Block.new()
+    let done: Vec<std.bytes.Bytes> = Vec.new<std.bytes.Bytes>()
+    loop {
+        let from: u64 = next.fetch_add(32u64, std.sync.Ordering.Relaxed)
+        if from >= h.len() { break }
+        for i in from..std.num.min<u64>(h.len(), from + 32u64) {
+            c.of(mut r, s, h, i)?
+            let start: u64 = 0u64
+            for k in 0u64..c.all.len() {
+                let x: Change = c.all[k]
+                if !std.bytes.eq(x.old, x.new) {
+                    content(mut r, s, x.new, x.new_mode, mut b)?
+                    content(mut r, s, x.old, x.old_mode, mut a)?
+                    differ.collect(a.view_of(), b.view_of(), mut bag)
+                }
+                if k + 1u64 == c.all.len() || k + 1u64 - start >= DOC_FILES || bag.all.len() >= DOC_GRAMS {
+                    block.close(mut bag, i, start, k + 1u64)
+                    start = k + 1u64
+                }
+            }
+        }
+        if block.grams.len() >= BLOCK_ENTRIES {
+            done.push(block.pack())
+            block = Block.new()
+        }
+    }
+    if block.ends.len() > 0u64 { done.push(block.pack()) }
+    done
+}
+
+/// Builds the whole index in memory, as pieces to be written in order.
+pub fn build(s: Store, h: History) -> Vec<std.bytes.Bytes> needs { std.tasks.Tasks } fails { Bad } {
+    let next = std.sync.Atomic.new(0u64)
+    let made: Vec<Result<Vec<std.bytes.Bytes>, Bad>> = std.tasks.par_map(crew(64u64), { _ => try index_some(s, h, next) })
+    let blocks: Vec<std.bytes.Bytes> = Vec.new<std.bytes.Bytes>()
+    for m in move made {
+        match move m {
+            .Ok(all) => { for b in move all { blocks.push(move b) } }
+            .Err(e) => { fail e }
+        }
+    }
+    let n: u64 = h.len()
+    let head: std.bytes.Bytes = std.bytes.Bytes.with_capacity(64u64 + blocks.len() * 8u64 + n * 40u64)
+    let size: u64 = 32u64 + (blocks.len() + 1u64) * 8u64 + n * 8u64 + n * 20u64 + (n + 1u64) * 4u64 + h.parents.len() * 4u64
+    let pad: u64 = (8u64 - (size & 7u64)) & 7u64
+    head.push_u64_le(MAGIC)
+    head.push_u64_le(n)
+    head.push_u64_le(h.parents.len())
+    head.push_u64_le(blocks.len())
+    let at: u64 = size + pad
+    for b in blocks {
+        head.push_u64_le(at)
+        at += b.len()
+    }
+    head.push_u64_le(at)
+    for d in h.date { head.push_u64_le(d) }
+    for x in h.first { head.push_u32_le(x) }
+    for x in h.parents { head.push_u32_le(x) }
+    for x in h.object { head.push_bytes(s.oid(x)) }
+    for _i in 0u64..pad { head.push_byte(0u8) }
+    let out: Vec<std.bytes.Bytes> = Vec.new<std.bytes.Bytes>()
+    out.push(move head)
+    for b in move blocks { out.push(move b) }
+    out
+}

@@ -1,0 +1,4 @@
+#!/bin/sh
+./b blood --json check 2>&1 | python3 -I -c "
+import json,sys
+d=json.load(sys.stdin);print(d['ok'],len(d['diagnostics']));[print(x[:${2:-700}]) for x in d['diagnostics'][:${1:-8}]]"

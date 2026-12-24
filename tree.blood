@@ -1,0 +1,218 @@
+/// What changed between two trees, in git's order.
+namespace strata
+
+@derive(Copy)
+pub struct Change {
+    pub old: [u8; 20]
+    pub new: [u8; 20]
+    /// File modes. Zero means the file isn't on that side.
+    pub old_mode: u32
+    pub new_mode: u32
+    pub path_at: u32
+    pub path_len: u32
+}
+
+pub const LINK: u32 = 0o160000u32
+priv const KIND: u32 = 0o170000u32
+priv const DIR: u32 = 0o040000u32
+
+pub fn is_regular(mode: u32) -> bool { (mode & KIND) == 0o100000u32 }
+
+pub struct Changes {
+    pub all: Vec<Change>
+    pub paths: Vec<u8>
+    priv prefix: Vec<u8>
+    priv spare: Vec<Vec<u8>>
+}
+
+pub fn Changes.new() -> Changes {
+    Changes { all: Vec.new<Change>(), paths: Vec.new<u8>(), prefix: Vec.new<u8>(), spare: Vec.new<Vec<u8>>() }
+}
+
+pub fn Changes.path(c: Changes, i: u64) -> [u8] {
+    let x: Change = c.all[i]
+    c.paths.view_of()[x.path_at.to_u64()..(x.path_at + x.path_len).to_u64()]
+}
+
+@derive(Copy)
+priv struct Entry { mode: u32, name: u64, name_end: u64, next: u64 }
+
+priv fn entry(d: [u8], at: u64) -> Entry fails { Bad } {
+    let mode: u32 = 0u32
+    let i: u64 = at
+    while i < d.len && d[i] != ' ' {
+        if d[i] < '0' || d[i] > '7' || mode > 0o1777777u32 { fail Bad.Object }
+        mode = mode * 8u32 + (d[i] - '0').to_u32()
+        i += 1u64
+    }
+    let name: u64 = i + 1u64
+    if name >= d.len { fail Bad.Object }
+    let end: u64 = d.find_byte(name, d.len, 0u8)
+    if end + 21u64 > d.len { fail Bad.Object }
+    Entry { mode: mode, name: name, name_end: end, next: end + 21u64 }
+}
+
+/// Tree order, where a directory sorts as if its name ended in a slash.
+priv fn compare(a: [u8], x: Entry, b: [u8], y: Entry) -> i32 {
+    let p: [u8] = a[x.name..x.name_end]
+    let q: [u8] = b[y.name..y.name_end]
+    let n: u64 = std.bytes.common_prefix_len(p, q)
+    let c: u8 = if n < p.len { p[n] } else if (x.mode & KIND) == DIR { '/' } else { 0u8 }
+    let d: u8 = if n < q.len { q[n] } else if (y.mode & KIND) == DIR { '/' } else { 0u8 }
+    if n < p.len && n < q.len || p.len != q.len || c != d {
+        if c < d { return -1i32 }
+        if c > d { return 1i32 }
+    }
+    0i32
+}
+
+pub fn id_at(d: [u8], at: u64) -> [u8; 20] {
+    let id: [u8; 20] = [0u8; 20]
+    for i in 0u64..20u64 { id[i] = d[at + i] }
+    id
+}
+
+priv fn Changes.file(mut c: Changes, a: [u8], x: Option<Entry>, b: [u8], y: Option<Entry>) {
+    let zero: [u8; 20] = [0u8; 20]
+    let at: u64 = c.paths.len()
+    c.paths.push_bytes(c.prefix.view_of())
+    let row = Change { old: zero, new: zero, old_mode: 0u32, new_mode: 0u32, path_at: at.to_u32(), path_len: 0u32 }
+    if y is .Some(e) {
+        c.paths.push_bytes(b[e.name..e.name_end])
+        row.new = id_at(b, e.name_end + 1u64)
+        row.new_mode = e.mode
+    }
+    if x is .Some(e) {
+        if row.new_mode == 0u32 { c.paths.push_bytes(a[e.name..e.name_end]) }
+        row.old = id_at(a, e.name_end + 1u64)
+        row.old_mode = e.mode
+    }
+    row.path_len = (c.paths.len() - at).to_u32()
+    c.all.push(row)
+}
+
+priv fn Changes.buffer(mut c: Changes) -> Vec<u8> {
+    c.spare.pop() ?? Vec.new<u8>()
+}
+
+priv fn Changes.one(mut c: Changes, mut r: Reader, s: Store, a: [u8], x: Option<Entry>, b: [u8], y: Option<Entry>, deep: u64) -> () fails { Bad } {
+    let old: u32 = NONE
+    let new: u32 = NONE
+    let dir: bool = false
+    let mark: u64 = c.prefix.len()
+    if x is .Some(e) {
+        if (e.mode & KIND) == DIR {
+            dir = true
+            old = s.find(a[e.name_end + 1u64..e.next])
+            if old == NONE { fail Bad.Missing }
+            c.prefix.push_bytes(a[e.name..e.name_end])
+        }
+    }
+    if y is .Some(e) {
+        if (e.mode & KIND) == DIR {
+            if !dir { c.prefix.push_bytes(b[e.name..e.name_end]) }
+            dir = true
+            new = s.find(b[e.name_end + 1u64..e.next])
+            if new == NONE { fail Bad.Missing }
+        }
+    }
+    if dir {
+        c.prefix.push('/')
+        c.walk(mut r, s, old, new, deep + 1u64)?
+        c.prefix.truncate(mark)
+    } else {
+        c.file(a, x, b, y)
+    }
+}
+
+priv fn Changes.walk(mut c: Changes, mut r: Reader, s: Store, old: u32, new: u32, deep: u64) -> () fails { Bad } {
+    if deep > 1024u64 { fail Bad.Object }
+    let left: Vec<u8> = c.buffer()
+    let right: Vec<u8> = c.buffer()
+    left.clear()
+    right.clear()
+    if old != NONE { if r.read(s, old, mut left)? != TREE { fail Bad.Object } }
+    if new != NONE { if r.read(s, new, mut right)? != TREE { fail Bad.Object } }
+    let a: [u8] = left.view_of()
+    let b: [u8] = right.view_of()
+    let i: u64 = 0u64
+    let j: u64 = 0u64
+    while i < a.len || j < b.len {
+        if i < a.len && j < b.len {
+            let same: u64 = std.bytes.common_prefix_len(a[i..a.len], b[j..b.len])
+            let end: u64 = i + same
+            while i + 24u64 <= end {
+                let nul: u64 = a.find_byte(i, end, 0u8)
+                if nul + 21u64 > end { break }
+                j += nul + 21u64 - i
+                i = nul + 21u64
+            }
+            if i >= a.len || j >= b.len { continue }
+            let x: Entry = entry(a, i)?
+            let y: Entry = entry(b, j)?
+            let o: i32 = compare(a, x, b, y)
+            if o < 0i32 {
+                c.one(mut r, s, a, .Some(x), b, .None, deep)?
+                i = x.next
+            } else if o > 0i32 {
+                c.one(mut r, s, a, .None, b, .Some(y), deep)?
+                j = y.next
+            } else {
+                if x.mode != y.mode || !std.bytes.eq(a[x.name_end..x.next], b[y.name_end..y.next]) {
+                    c.one(mut r, s, a, .Some(x), b, .Some(y), deep)?
+                }
+                i = x.next
+                j = y.next
+            }
+        } else if i < a.len {
+            let x: Entry = entry(a, i)?
+            c.one(mut r, s, a, .Some(x), b, .None, deep)?
+            i = x.next
+        } else {
+            let y: Entry = entry(b, j)?
+            c.one(mut r, s, a, .None, b, .Some(y), deep)?
+            j = y.next
+        }
+    }
+    c.spare.push(move left)
+    c.spare.push(move right)
+}
+
+/// Fills `c` with the files that differ. `NONE` stands for an empty tree.
+pub fn Changes.between(mut c: Changes, mut r: Reader, s: Store, old: u32, new: u32) -> () fails { Bad } {
+    c.all.clear()
+    c.paths.clear()
+    c.prefix.clear()
+    if old != new { c.walk(mut r, s, old, new, 0u64)? }
+}
+
+/// Fills `c` with what commit `id` changed. Merges change nothing, as in `git log`.
+pub fn Changes.of(mut c: Changes, mut r: Reader, s: Store, h: History, id: u64) -> () fails { Bad } {
+    let a: u64 = h.first[id].to_u64()
+    let b: u64 = h.first[id + 1u64].to_u64()
+    if b - a > 1u64 {
+        c.all.clear()
+        c.paths.clear()
+        return
+    }
+    let old: u32 = if a == b { NONE } else { h.tree[h.parents[a].to_u64()] }
+    c.between(mut r, s, old, h.tree[id])?
+}
+
+/// Reads one side of a change the way git's diff sees it.
+pub fn content(mut r: Reader, s: Store, id: [u8; 20], mode: u32, mut out: Vec<u8>) -> () fails { Bad } {
+    out.clear()
+    if mode == 0u32 { return }
+    if (mode & KIND) == LINK {
+        out.push_bytes(b"Subproject commit ")
+        for i in 0u64..20u64 {
+            out.push(b"0123456789abcdef"[(id[i] >> 4u8).to_u64()])
+            out.push(b"0123456789abcdef"[(id[i] & 15u8).to_u64()])
+        }
+        out.push('\n')
+        return
+    }
+    let n: u32 = s.find(id)
+    if n == NONE { fail Bad.Missing }
+    if r.read(s, n, mut out)? != BLOB { fail Bad.Object }
+}

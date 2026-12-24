@@ -1,0 +1,88 @@
+namespace strata
+
+priv fn run(args: Vec<str>) -> () needs { std.sys.Stdio, std.sys.Fs, std.tasks.Tasks } fails { Bad, std.sys.IoError } {
+    let maps = Maps.open(git_dir(args[1])?)?
+    defer Maps.close(move maps)
+    let s = Store.over(maps)?
+    if args[0] == "check" {
+        let c = check(s)
+        std.sys.Stdio.write_out("${c.objects} objects, ${c.bytes} bytes, ${c.wrong} wrong\n")?
+    } else if args[0] == "index" {
+        let t0: u64 = std.perf.now_ns()
+        let h = History.load(s, s.find(from_hex(args[2])?))?
+        let t1: u64 = std.perf.now_ns()
+        let parts = build(s, h)?
+        let t2: u64 = std.perf.now_ns()
+        let fd = std.sys.Fs.open(args[3], std.sys.OpenHow.Truncate)?
+        defer std.sys.Fs.close_quiet(move fd)
+        for p in parts { std.sys.Fs.write_all(fd, p.view_of())? }
+        std.sys.Stdio.eprintln("load ${(t1 - t0) / 1000000u64} ms, index ${(t2 - t1) / 1000000u64} ms")
+    } else if args[0] == "ask" {
+        let t0: u64 = std.perf.now_ns()
+        let map = std.sys.Fs.mmap_ro_os(std.path.OsPath.from_str(args[2]))?
+        defer std.ReadMap.close(move map) ?? ()
+        let ix = Index.over(map.view_of())?
+        let spots: Vec<Spot> = ix.spots(args[3])
+        let t1: u64 = std.perf.now_ns()
+        let w = Work.of(move spots, s, ix)
+        let hits: Vec<Hit> = w.run(s, args[3])?
+        hits.sort_by_key({ h => h.commit })
+        let t2: u64 = std.perf.now_ns()
+        let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(65536u64)
+        for h in hits { push_id(ix.oid(h.commit.to_u64()), mut out); out.push_byte('\n') }
+        std.sys.Stdio.write_out(out)?
+        std.sys.Stdio.eprintln("narrow ${(t1 - t0) / 1000u64} us, ${w.commit.len()} commits checked, ${hits.len()} hits, ${(t2 - t1) / 1000u64} us")
+    } else if args[0] == "names" {
+        let t0: u64 = std.perf.now_ns()
+        let h = History.load(s, s.find(from_hex(args[2])?))?
+        let t1: u64 = std.perf.now_ns()
+        let next = std.sync.Atomic.new(0u64)
+        let parts: Vec<Vec<(u64, std.bytes.Bytes)>> = std.tasks.par_map(crew(64u64), { _ => names(s, h, next) })
+        let t2: u64 = std.perf.now_ns()
+        std.sys.Stdio.eprintln("load ${(t1 - t0) / 1000000u64} ms, tree diffs ${(t2 - t1) / 1000000u64} ms")
+        let at: Vec<(u64, u64, u64)> = Vec.new<(u64, u64, u64)>()
+        for i in 0u64..parts.len() { for j in 0u64..parts[i].len() { at.push((parts[i][j].0, i, j)) } }
+        at.sort()
+        for x in at { std.sys.Stdio.write_out(parts[x.1][x.2].1)? }
+    }
+}
+
+pub fn push_id(id: [u8], mut out: std.bytes.Bytes) {
+    for i in 0u64..20u64 {
+        out.push_byte(b"0123456789abcdef"[(id[i] >> 4u8).to_u64()])
+        out.push_byte(b"0123456789abcdef"[(id[i] & 15u8).to_u64()])
+    }
+}
+
+priv fn names(s: Store, h: History, next: std.sync.Atomic<u64>) -> Vec<(u64, std.bytes.Bytes)> {
+    let r = Reader.new(64_000_000u64)
+    let c = Changes.new()
+    let all: Vec<(u64, std.bytes.Bytes)> = Vec.new<(u64, std.bytes.Bytes)>()
+    loop {
+        let from: u64 = next.fetch_add(64u64, std.sync.Ordering.Relaxed)
+        if from >= h.len() { break }
+        let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(65536u64)
+        for i in from..std.num.min<u64>(h.len(), from + 64u64) {
+            c.of(mut r, s, h, i) ?? ()
+            push_id(s.oid(h.object[i]), mut out)
+            out.push_byte('\n')
+            for k in 0u64..c.all.len() {
+                out.push_str(if c.all[k].old_mode == 0u32 { "A\t" } else if c.all[k].new_mode == 0u32 { "D\t" } else { "M\t" })
+                out.push_bytes(c.path(k))
+                out.push_byte('\n')
+            }
+        }
+        all.push((from, move out))
+    }
+    all
+}
+
+pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Env } {
+    let args: Vec<str> = std.os.args()
+    provide { std.tasks.PoolTasks } {
+        try { run(args)?; 0u8 } catch {
+            std.sys.IoError { path, .. } => { std.sys.Stdio.eprintln("strata: can't read $path"); 1u8 },
+            e => { std.sys.Stdio.eprintln("strata: $e"); 1u8 }
+        }
+    }
+}

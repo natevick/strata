@@ -1,0 +1,234 @@
+/// Finds the lines that differ between two files, and collects their trigrams.
+///
+/// The index rests on one fact. If two files pair up some of their lines, equal and in the same
+/// order, then any text without a line break that sits wholly in paired lines occurs equally
+/// often in both. So a change can only alter how often such a text occurs if the text occurs in
+/// an unpaired line. Pairing fewer lines than possible costs time later, never an answer.
+namespace strata
+
+/// Bytes fall into 64 classes: letters without case, digits, common punctuation, and a few
+/// for the rest. Three classes make an 18-bit gram. Different texts may share a gram, which
+/// only means more places to check.
+pub const GRAMS: u64 = 262_144u64
+
+priv const CLASS: [u8; 256] = classes()
+
+priv fn classes() -> [u8; 256] {
+    let out: [u8; 256] = [0u8; 256]
+    for i in 0u64..26u64 {
+        out[65u64 + i] = (i + 1u64).to_u8()
+        out[97u64 + i] = (i + 1u64).to_u8()
+    }
+    for i in 0u64..10u64 { out[48u64 + i] = (i + 27u64).to_u8() }
+    let marks: [u8; 23] = b"_ \t.,:;(){}[]\"'/-=<>#*@"
+    for i in 0u64..23u64 { out[marks[i].to_u64()] = (i + 37u64).to_u8() }
+    let rest: [u8; 12] = b"!$%&+?\\^`|~\r"
+    for i in 0u64..12u64 { out[rest[i].to_u64()] = (60u64 + (i & 1u64)).to_u8() }
+    for i in 128u64..256u64 { out[i] = (62u64 + (i & 1u64)).to_u8() }
+    out
+}
+
+/// A set of trigrams, kept as a bitmap plus the list of what is in it.
+pub struct Bag {
+    pub all: Vec<u32>
+    priv bits: Vec<u64>
+}
+
+pub fn Bag.new() -> Bag { Bag { all: Vec.new<u32>(), bits: Vec.filled<u64>(4096u64, 0u64) } }
+
+pub fn Bag.clear(mut b: Bag) {
+    for t in b.all { b.bits[(t >> 6u32).to_u64()] = 0u64 }
+    b.all.clear()
+}
+
+/// Adds every trigram of `text` that doesn't include a line break.
+pub fn Bag.add(mut b: Bag, text: [u8]) {
+    if text.len < 3u64 { return }
+    let t: u32 = 0u32
+    let run: u64 = 0u64
+    for c in text {
+        if c == '\n' {
+            run = 0u64
+        } else {
+            t = ((t & 0xFFFu32) << 6u32) | CLASS[c.to_u64()].to_u32()
+            run += 1u64
+            if run >= 3u64 {
+                let w: u64 = (t >> 6u32).to_u64()
+                let m: u64 = 1u64 << (t & 63u32).to_u64()
+                let old: u64 = b.bits[w]
+                if (old & m) == 0u64 {
+                    b.bits[w] = old | m
+                    b.all.push(t)
+                }
+            }
+        }
+    }
+}
+
+@derive(Copy)
+priv struct Seen { hash: u64, a: u32, b: u32 }
+
+priv const MANY: u32 = 0xFFFF_FFFEu32
+
+pub struct Differ {
+    priv a_at: Vec<u64>
+    priv b_at: Vec<u64>
+    priv a_hash: Vec<u64>
+    priv b_hash: Vec<u64>
+    priv table: Vec<Seen>
+    priv pairs: Vec<(u32, u32)>
+    priv tails: Vec<u32>
+    priv back: Vec<u32>
+    priv a_same: Vec<u8>
+    priv b_same: Vec<u8>
+}
+
+pub fn Differ.new() -> Differ {
+    Differ {
+        a_at: Vec.new<u64>(), b_at: Vec.new<u64>(), a_hash: Vec.new<u64>(), b_hash: Vec.new<u64>(),
+        table: Vec.new<Seen>(), pairs: Vec.new<(u32, u32)>(), tails: Vec.new<u32>(), back: Vec.new<u32>(),
+        a_same: Vec.new<u8>(), b_same: Vec.new<u8>(),
+    }
+}
+
+priv fn refill<T: Copy>(mut v: Vec<T>, n: u64, x: T) {
+    v.clear()
+    v.reserve(n)
+    for _i in 0u64..n { v.push(x.clone()) }
+}
+
+/// Splits into lines: `at[i]..at[i + 1]` is line `i`, with its line break.
+priv fn split(d: [u8], mut at: Vec<u64>, mut hash: Vec<u64>) {
+    at.clear()
+    hash.clear()
+    let i: u64 = 0u64
+    while i < d.len {
+        let nl: u64 = d.find_byte(i, d.len, '\n')
+        let end: u64 = if nl < d.len { nl + 1u64 } else { nl }
+        at.push(i)
+        hash.push(std.hash.wyhash(d[i..end], 7u64))
+        i = end
+    }
+    at.push(d.len)
+}
+
+priv fn Differ.slot(d: Differ, hash: u64) -> u64 {
+    let mask: u64 = d.table.len() - 1u64
+    let i: u64 = hash & mask
+    while d.table[i].a != 0u32 || d.table[i].b != 0u32 {
+        if d.table[i].hash == hash { break }
+        i = (i + 1u64) & mask
+    }
+    i
+}
+
+/// Pairs up lines: first those that occur once on each side, then equal neighbours of pairs.
+priv fn Differ.pair(mut d: Differ, a: [u8], b: [u8]) {
+    let n: u64 = d.a_hash.len()
+    let m: u64 = d.b_hash.len()
+    d.a_same.clear()
+    refill(mut d.a_same, n, 0u8)
+    d.b_same.clear()
+    refill(mut d.b_same, m, 0u8)
+    let size: u64 = 16u64
+    while size < (n + m) * 2u64 { size = size * 2u64 }
+    d.table.clear()
+    refill(mut d.table, size, Seen { hash: 0u64, a: 0u32, b: 0u32 })
+    for i in 0u64..n {
+        let h: u64 = d.a_hash[i]
+        let k: u64 = d.slot(h)
+        let one: u32 = if d.table[k].a == 0u32 { i.to_u32() + 1u32 } else { MANY }
+        d.table[k] = Seen { hash: h, a: one, b: d.table[k].b }
+    }
+    for j in 0u64..m {
+        let h: u64 = d.b_hash[j]
+        let k: u64 = d.slot(h)
+        let one: u32 = if d.table[k].b == 0u32 { j.to_u32() + 1u32 } else { MANY }
+        d.table[k] = Seen { hash: h, a: d.table[k].a, b: one }
+    }
+    d.pairs.clear()
+    for i in 0u64..n {
+        let x: Seen = d.table[d.slot(d.a_hash[i])]
+        if x.a != MANY && x.b != MANY && x.b != 0u32 { d.pairs.push((i.to_u32(), x.b - 1u32)) }
+    }
+    // The longest run of pairs that rises on both sides.
+    d.tails.clear()
+    d.back.clear()
+    for i in 0u64..d.pairs.len() {
+        let v: u32 = d.pairs[i].1
+        let lo: u64 = 0u64
+        let hi: u64 = d.tails.len()
+        while lo < hi {
+            let mid: u64 = (lo + hi) >> 1u64
+            if d.pairs[d.tails[mid].to_u64()].1 < v { lo = mid + 1u64 } else { hi = mid }
+        }
+        d.back.push(if lo == 0u64 { NONE } else { d.tails[lo - 1u64] })
+        if lo == d.tails.len() { d.tails.push(i.to_u32()) } else { d.tails[lo] = i.to_u32() }
+    }
+    if d.tails.len() == 0u64 { return }
+    let at: u32 = d.tails[d.tails.len() - 1u64]
+    // From the last pair to the first, growing each both ways until it meets another.
+    let stop_a: u64 = n
+    let stop_b: u64 = m
+    while at != NONE {
+        let p: (u32, u32) = d.pairs[at.to_u64()]
+        let i: u64 = p.0.to_u64()
+        let j: u64 = p.1.to_u64()
+        let k: u64 = 0u64
+        while i + k < stop_a && j + k < stop_b && d.a_hash[i + k] == d.b_hash[j + k] && d.a_same[i + k] == 0u8 && d.b_same[j + k] == 0u8 {
+            d.a_same[i + k] = 1u8
+            d.b_same[j + k] = 1u8
+            k += 1u64
+        }
+        let low: u32 = d.back[at.to_u64()]
+        let floor_a: u64 = if low == NONE { 0u64 } else { d.pairs[low.to_u64()].0.to_u64() + 1u64 }
+        let floor_b: u64 = if low == NONE { 0u64 } else { d.pairs[low.to_u64()].1.to_u64() + 1u64 }
+        k = 1u64
+        while i >= floor_a + k && j >= floor_b + k && d.a_hash[i - k] == d.b_hash[j - k] {
+            d.a_same[i - k] = 1u8
+            d.b_same[j - k] = 1u8
+            k += 1u64
+        }
+        stop_a = i - (k - 1u64)
+        stop_b = j - (k - 1u64)
+        at = low
+    }
+}
+
+/// Adds the trigrams of every line that differs between `a` and `b`.
+pub fn Differ.collect(mut d: Differ, a: [u8], b: [u8], mut bag: Bag) {
+    let head: u64 = std.bytes.common_prefix_len(a, b)
+    if head == a.len && head == b.len { return }
+    while head > 0u64 && a[head - 1u64] != '\n' { head -= 1u64 }
+    let x: u64 = a.len
+    let y: u64 = b.len
+    while x >= head + 32u64 && y >= head + 32u64 && std.bytes.eq(a[x - 32u64..x], b[y - 32u64..y]) {
+        x -= 32u64
+        y -= 32u64
+    }
+    while x > head && y > head && a[x - 1u64] == b[y - 1u64] {
+        x -= 1u64
+        y -= 1u64
+    }
+    // Move forward to where a line starts on both sides.
+    while x < a.len && !((x == head || a[x - 1u64] == '\n') && (y == head || b[y - 1u64] == '\n')) {
+        x += 1u64
+        y += 1u64
+    }
+    let p: [u8] = a[head..x]
+    let q: [u8] = b[head..y]
+    if p.len == 0u64 || q.len == 0u64 {
+        bag.add(p)
+        bag.add(q)
+        return
+    }
+    split(p, mut d.a_at, mut d.a_hash)
+    split(q, mut d.b_at, mut d.b_hash)
+    d.pair(p, q)
+    for i in 0u64..d.a_hash.len() {
+        if d.a_same[i] == 0u8 { bag.add(p[d.a_at[i]..d.a_at[i + 1u64]]) }
+    }
+    for j in 0u64..d.b_hash.len() {
+        if d.b_same[j] == 0u8 { bag.add(q[d.b_at[j]..d.b_at[j + 1u64]]) }
+    }
+}

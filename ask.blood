@@ -1,0 +1,296 @@
+/// Answers a query: the index narrows it to a few documents, then the files themselves decide.
+namespace strata
+
+/// A view of an index file.
+pub struct Index {
+    pub d: [u8]
+    pub commits: u64
+    pub links: u64
+    pub blocks: u64
+}
+
+pub fn Index.over(d: [u8]) -> Index fails { Bad } {
+    if d.len < 64u64 || std.bytes.load_u64_le(d, 0u64) != MAGIC { fail Bad.Index }
+    let ix = Index {
+        d: d, commits: std.bytes.load_u64_le(d, 8u64), links: std.bytes.load_u64_le(d, 16u64),
+        blocks: std.bytes.load_u64_le(d, 24u64),
+    }
+    if ix.commits > NONE.to_u64() || ix.links > NONE.to_u64() || ix.blocks > 1_000_000u64 { fail Bad.Index }
+    if ix.oid_at(ix.commits) > d.len || std.bytes.load_u64_le(d, 32u64 + ix.blocks * 8u64) != d.len { fail Bad.Index }
+    ix
+}
+
+priv fn Index.date_at(ix: Index) -> u64 { 32u64 + (ix.blocks + 1u64) * 8u64 }
+priv fn Index.first_at(ix: Index) -> u64 { ix.date_at() + ix.commits * 8u64 }
+priv fn Index.link_at(ix: Index) -> u64 { ix.first_at() + (ix.commits + 1u64) * 4u64 }
+priv fn Index.oid_at(ix: Index, i: u64) -> u64 { ix.link_at() + ix.links * 4u64 + i * 20u64 }
+
+pub fn Index.oid(ix: Index, i: u64) -> [u8] {
+    let at: u64 = ix.oid_at(i)
+    ix.d[at..at + 20u64]
+}
+
+pub fn Index.date(ix: Index, i: u64) -> u64 { std.bytes.load_u64_le(ix.d, ix.date_at() + i * 8u64) }
+
+priv fn u32_at(d: [u8], base: u64, i: u64) -> u64 { std.bytes.load_u32_le(d, base + i * 4u64).to_u64() }
+
+priv fn Index.block(ix: Index, b: u64) -> [u8] {
+    ix.d[std.bytes.load_u64_le(ix.d, 32u64 + b * 8u64)..std.bytes.load_u64_le(ix.d, 40u64 + b * 8u64)]
+}
+
+pub fn take_varint(d: [u8], mut at: u64) -> u64 {
+    let v: u64 = 0u64
+    let shift: u64 = 0u64
+    loop {
+        let c: u8 = d[at]
+        at += 1u64
+        v |= (c & 127u8).to_u64() << shift
+        if c < 128u8 || shift > 28u64 { break }
+        shift += 7u64
+    }
+    v
+}
+
+/// Unpacks a list written by `push_list`.
+pub fn take_list(d: [u8], at: u64, docs: u64, mut out: Vec<u32>) {
+    out.clear()
+    let pos: u64 = at
+    let n: u64 = take_varint(d, mut pos)
+    if n == 0u64 || n > docs { return }
+    let k: u64 = rice(n, docs)
+    let low: u64 = (1u64 << k) - 1u64
+    let bit: u64 = pos * 8u64
+    let next: u64 = 0u64
+    out.reserve(n)
+    for _i in 0u64..n {
+        let q: u64 = 0u64
+        loop {
+            let w: u64 = std.bytes.load_u64_le(d, bit >> 3u64) >> (bit & 7u64)
+            if w != 0u64 {
+                let z: u64 = w.trailing_zeros()
+                q += z
+                bit += z + 1u64
+                break
+            }
+            q += 64u64 - (bit & 7u64)
+            bit += 64u64 - (bit & 7u64)
+            if q > docs { return }
+        }
+        let rest: u64 = (std.bytes.load_u64_le(d, bit >> 3u64) >> (bit & 7u64)) & low
+        bit += k
+        next += (q << k) | rest
+        out.push(next.to_u32())
+        next += 1u64
+    }
+}
+
+/// The part of one commit that may hold an answer.
+@derive(Copy, Eq, Ord)
+pub struct Spot { pub commit: u32, pub from: u32, pub to: u32 }
+
+/// Adds the documents in block `b` that contain every gram.
+priv fn Index.narrow(ix: Index, b: u64, grams: Vec<u32>, mut out: Vec<Spot>) {
+    let d: [u8] = ix.block(b)
+    let docs: u64 = u32_at(d, 0u64, 0u64)
+    let runs: u64 = 12u64 + docs * 12u64
+    let dir: u64 = runs + GRAMS / 8u64
+    let lists: u64 = dir + u32_at(d, 4u64, 0u64)
+    let found: Vec<(u64, u64)> = Vec.new<(u64, u64)>()
+    for g in grams {
+        let run: u64 = (g >> 6u32).to_u64()
+        let pos: u64 = dir + u32_at(d, runs, run * 2u64)
+        let at: u64 = lists + u32_at(d, runs, run * 2u64 + 1u64)
+        for _k in 0u32..(g & 63u32) { at += take_varint(d, mut pos) }
+        let size: u64 = take_varint(d, mut pos)
+        if size == 0u64 { return }
+        found.push((size, at))
+    }
+    found.sort()
+    let keep: Vec<u32> = Vec.new<u32>()
+    let next: Vec<u32> = Vec.new<u32>()
+    for i in 0u64..found.len() {
+        if i == 0u64 {
+            take_list(d, found[i].1, docs, mut keep)
+        } else {
+            take_list(d, found[i].1, docs, mut next)
+            let to: u64 = 0u64
+            let j: u64 = 0u64
+            for k in 0u64..keep.len() {
+                let x: u32 = keep[k]
+                while j < next.len() && next[j] < x { j += 1u64 }
+                if j < next.len() && next[j] == x {
+                    keep[to] = x
+                    to += 1u64
+                }
+            }
+            keep.truncate(to)
+        }
+        if keep.len() == 0u64 { return }
+    }
+    if found.len() == 0u64 { for x in 0u64..docs { keep.push(x.to_u32()) } }
+    for x in keep {
+        let at: u64 = 12u64 + x.to_u64() * 12u64
+        out.push(Spot {
+            commit: std.bytes.load_u32_le(d, at), from: std.bytes.load_u32_le(d, at + 4u64), to: std.bytes.load_u32_le(d, at + 8u64),
+        })
+    }
+}
+
+/// The grams a text must have. Empty when the index can't help: short texts and line breaks.
+pub fn grams_of(needle: [u8]) -> Vec<u32> {
+    if needle.len < 3u64 || needle.find_byte(0u64, needle.len, '\n') < needle.len { return Vec.new<u32>() }
+    let bag = Bag.new()
+    bag.add(needle)
+    bag.all.clone()
+}
+
+pub fn Index.spots(ix: Index, needle: [u8]) -> Vec<Spot> needs { std.tasks.Tasks } {
+    let grams: Vec<u32> = grams_of(needle)
+    let all: Vec<Spot> = Vec.new<Spot>()
+    if ix.blocks < 48u64 {
+        for b in 0u64..ix.blocks { ix.narrow(b, grams, mut all) }
+    } else {
+        let next = std.sync.Atomic.new(0u64)
+        let parts: Vec<Vec<Spot>> = std.tasks.par_map(crew(8u64), { _ => {
+            let some: Vec<Spot> = Vec.new<Spot>()
+            loop {
+                let b: u64 = next.fetch_add(1u64, std.sync.Ordering.Relaxed)
+                if b >= ix.blocks { break }
+                ix.narrow(b, grams, mut some)
+            }
+            some
+        } })
+        for p in parts { all.append_copy(p) }
+    }
+    all.sort_unstable()
+    all
+}
+
+/// Counts `needle` the way git does: matches don't overlap.
+pub fn count(d: [u8], needle: [u8]) -> u32 {
+    let n: u32 = 0u32
+    let at: u64 = 0u64
+    while at + needle.len <= d.len {
+        let i: u64 = d.find(at, d.len, needle)
+        if i >= d.len { break }
+        n += 1u32
+        at = i + needle.len
+    }
+    n
+}
+
+pub struct Touched { pub path: Vec<u8>, pub was: Vec<u8>, pub before: u32, pub after: u32 }
+
+pub struct Hit { pub commit: u32, pub object: u32, pub files: Vec<Touched> }
+
+/// Finds a commit's parents and tree. Only the first parent matters to the diff.
+pub struct Origin { pub tree: u32, pub parents: Vec<u32> }
+
+pub fn origin(mut r: Reader, s: Store, n: u32, mut buf: Vec<u8>) -> Origin fails { Bad } {
+    if n == NONE { fail Bad.Missing }
+    if r.read(s, n, mut buf)? != COMMIT { fail Bad.Object }
+    let d: [u8] = buf.view_of()
+    if !starts(d, 0u64, b"tree ") { fail Bad.Object }
+    let o = Origin { tree: s.find(from_hex(d[5u64..d.len])?), parents: Vec.new<u32>() }
+    let at: u64 = 46u64
+    while starts(d, at, b"parent ") {
+        o.parents.push(s.find(from_hex(d[at + 7u64..d.len])?))
+        at += 48u64
+    }
+    o
+}
+
+priv struct Desk { r: Reader, c: Changes, a: Vec<u8>, b: Vec<u8> }
+
+/// Checks the given files of one commit, and says which of them count.
+priv fn Desk.check(mut k: Desk, s: Store, object: u32, parts: [Spot], needle: [u8]) -> Option<Hit> fails { Bad } {
+    let o = origin(mut k.r, s, object, mut k.a)?
+    if o.parents.len() > 1u64 { return .None }
+    let old: u32 = if o.parents.len() == 0u64 { NONE } else { origin(mut k.r, s, o.parents[0u64], mut k.a)?.tree }
+    k.c.between(mut k.r, s, old, o.tree)?
+    let n: u64 = k.c.all.len()
+    let was: Vec<u32> = Vec.filled<u32>(n, 0u32)
+    let now: Vec<u32> = Vec.filled<u32>(n, 0u32)
+    let added: Vec<u32> = Vec.new<u32>()
+    let gone: Vec<u32> = Vec.new<u32>()
+    let any: bool = false
+    for p in parts {
+        for i in p.from.to_u64()..std.num.min<u64>(p.to.to_u64(), n) {
+            let x: Change = k.c.all[i]
+            if std.bytes.eq(x.old, x.new) { continue }
+            content(mut k.r, s, x.new, x.new_mode, mut k.b)?
+            now[i] = count(k.b.view_of(), needle)
+            content(mut k.r, s, x.old, x.old_mode, mut k.a)?
+            was[i] = count(k.a.view_of(), needle)
+            if was[i] == now[i] { continue }
+            any = true
+            if x.old_mode == 0u32 { added.push(now[i]) }
+            if x.new_mode == 0u32 { gone.push(was[i]) }
+        }
+    }
+    if !any { return .None }
+    // A rename can only cancel an added file against a deleted one with the same count.
+    let mate: Vec<u32> = if added.len() > 0u64 && gone.len() > 0u64 { renames(k.c, mut k.r, s)? } else { Vec.filled<u32>(n, NONE) }
+    let h = Hit { commit: 0u32, object: object, files: Vec.new<Touched>() }
+    for i in 0u64..n {
+        let m: u32 = mate[i]
+        let x: Change = k.c.all[i]
+        if m != NONE {
+            if x.new_mode == 0u32 || was[m.to_u64()] == now[i] { continue }
+            h.files.push(Touched { path: k.c.path(i).to_vec(), was: k.c.path(m.to_u64()).to_vec(), before: was[m.to_u64()], after: now[i] })
+        } else if was[i] != now[i] {
+            h.files.push(Touched { path: k.c.path(i).to_vec(), was: Vec.new<u8>(), before: was[i], after: now[i] })
+        }
+    }
+    if h.files.len() == 0u64 { .None } else { .Some(move h) }
+}
+
+/// Commits to look at, each with its object number and the runs of files worth reading.
+pub struct Work { pub commit: Vec<u32>, pub object: Vec<u32>, pub first: Vec<u32>, pub spots: Vec<Spot> }
+
+pub fn Work.of(move spots: Vec<Spot>, s: Store, ix: Index) -> Work {
+    let w = Work { commit: Vec.new<u32>(), object: Vec.new<u32>(), first: Vec.new<u32>(), spots: move spots }
+    for i in 0u64..w.spots.len() {
+        let c: u32 = w.spots[i].commit
+        if i == 0u64 || c != w.spots[i - 1u64].commit {
+            w.commit.push(c)
+            w.object.push(s.find(ix.oid(c.to_u64())))
+            w.first.push(i.to_u32())
+        }
+    }
+    w.first.push(w.spots.len().to_u32())
+    w
+}
+
+pub fn Work.run(w: Work, s: Store, needle: [u8]) -> Vec<Hit> needs { std.tasks.Tasks } fails { Bad } {
+    let next = std.sync.Atomic.new(0u64)
+    let n: u64 = w.commit.len()
+    let step: u64 = std.num.clamp<u64>(n / 512u64, 1u64, 32u64)
+    let parts: Vec<Result<Vec<Hit>, Bad>> = std.tasks.par_map(crew(std.num.max<u64>(1u64, std.num.min<u64>(n / 2u64, 64u64))), { _ => try work_some(w, s, needle, next, step) })
+    let all: Vec<Hit> = Vec.new<Hit>()
+    for p in move parts {
+        match move p {
+            .Ok(hits) => { for h in move hits { all.push(move h) } }
+            .Err(e) => { fail e }
+        }
+    }
+    all
+}
+
+priv fn work_some(w: Work, s: Store, needle: [u8], next: std.sync.Atomic<u64>, step: u64) -> Vec<Hit> fails { Bad } {
+    let k = Desk { r: Reader.new(64_000_000u64), c: Changes.new(), a: Vec.new<u8>(), b: Vec.new<u8>() }
+    let out: Vec<Hit> = Vec.new<Hit>()
+    loop {
+        let from: u64 = next.fetch_add(step, std.sync.Ordering.Relaxed)
+        if from >= w.commit.len() { break }
+        for i in from..std.num.min<u64>(w.commit.len(), from + step) {
+            let parts: [Spot] = w.spots.view_of()[w.first[i].to_u64()..w.first[i + 1u64].to_u64()]
+            if k.check(s, w.object[i], parts, needle)? is .Some(h) {
+                let x: Hit = h.clone()
+                x.commit = w.commit[i]
+                out.push(move x)
+            }
+        }
+    }
+    out
+}

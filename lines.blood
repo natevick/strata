@@ -1,14 +1,5 @@
-/// Finds the lines that differ between two files, and collects their trigrams.
-///
-/// The index rests on one fact. If two files pair up some of their lines, equal and in the same
-/// order, then any text without a line break that sits wholly in paired lines occurs equally
-/// often in both. So a change can only alter how often such a text occurs if the text occurs in
-/// an unpaired line. Pairing fewer lines than possible costs time later, never an answer.
 namespace strata
 
-/// Bytes fall into 64 classes: letters without case, digits, common punctuation, and a few
-/// for the rest. Three classes make an 18-bit gram. Different texts may share a gram, which
-/// only means more places to check.
 pub const GRAMS: u64 = 262_144u64
 
 priv const CLASS: [u8; 256] = classes()
@@ -28,7 +19,6 @@ priv fn classes() -> [u8; 256] {
     out
 }
 
-/// A set of trigrams, kept as a bitmap plus the list of what is in it.
 pub struct Bag {
     pub all: Vec<u32>
     priv bits: Vec<u64>
@@ -41,7 +31,6 @@ pub fn Bag.clear(mut b: Bag) {
     b.all.clear()
 }
 
-/// Adds every trigram of `text` that doesn't include a line break.
 pub fn Bag.add(mut b: Bag, text: [u8]) {
     if text.len < 3u64 { return }
     let t: u32 = 0u32
@@ -97,7 +86,6 @@ priv fn refill<T: Copy>(mut v: Vec<T>, n: u64, x: T) {
     for _i in 0u64..n { v.push(x.clone()) }
 }
 
-/// Splits into lines: `at[i]..at[i + 1]` is line `i`, with its line break.
 priv fn split(d: [u8], mut at: Vec<u64>, mut hash: Vec<u64>) {
     at.clear()
     hash.clear()
@@ -122,7 +110,6 @@ priv fn Differ.slot(d: Differ, hash: u64) -> u64 {
     i
 }
 
-/// Pairs up lines: first those that occur once on each side, then equal neighbours of pairs.
 priv fn Differ.pair(mut d: Differ, a: [u8], b: [u8]) {
     let n: u64 = d.a_hash.len()
     let m: u64 = d.b_hash.len()
@@ -151,7 +138,6 @@ priv fn Differ.pair(mut d: Differ, a: [u8], b: [u8]) {
         let x: Seen = d.table[d.slot(d.a_hash[i])]
         if x.a != MANY && x.b != MANY && x.b != 0u32 { d.pairs.push((i.to_u32(), x.b - 1u32)) }
     }
-    // The longest run of pairs that rises on both sides.
     d.tails.clear()
     d.back.clear()
     for i in 0u64..d.pairs.len() {
@@ -167,7 +153,6 @@ priv fn Differ.pair(mut d: Differ, a: [u8], b: [u8]) {
     }
     if d.tails.len() == 0u64 { return }
     let at: u32 = d.tails[d.tails.len() - 1u64]
-    // From the last pair to the first, growing each both ways until it meets another.
     let stop_a: u64 = n
     let stop_b: u64 = m
     while at != NONE {
@@ -195,7 +180,6 @@ priv fn Differ.pair(mut d: Differ, a: [u8], b: [u8]) {
     }
 }
 
-/// Adds the trigrams of every line that differs between `a` and `b`.
 pub fn Differ.collect(mut d: Differ, a: [u8], b: [u8], mut bag: Bag) {
     let head: u64 = std.bytes.common_prefix_len(a, b)
     if head == a.len && head == b.len { return }
@@ -210,7 +194,6 @@ pub fn Differ.collect(mut d: Differ, a: [u8], b: [u8], mut bag: Bag) {
         x -= 1u64
         y -= 1u64
     }
-    // Move forward to where a line starts on both sides.
     while x < a.len && !((x == head || a[x - 1u64] == '\n') && (y == head || b[y - 1u64] == '\n')) {
         x += 1u64
         y += 1u64

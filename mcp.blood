@@ -1,0 +1,69 @@
+namespace strata
+
+priv const TOOL: str = r#"{"tools":[{"name":"text_history","description":"Find every commit that added or removed a piece of text in a git repository, newest first: when a function, setting, error message or line of code appeared, moved or vanished, and who did it. Gives the same commits as `git log -S`, usually in milliseconds. Each file shows how often the text occurred before and after. The first call on a repository builds an index.","inputSchema":{"type":"object","properties":{"text":{"type":"string","description":"Exact text to look for. Not a regular expression."},"repo":{"type":"string","description":"Path to the repository. Default: the server's own folder."},"rev":{"type":"string","description":"Branch, tag or commit to look back from. Default: HEAD."},"path":{"type":"string","description":"Only show changes to files under this path."},"ignore_case":{"type":"boolean"},"oldest_first":{"type":"boolean","description":"Start from the first commit, to see where the text came from."},"limit":{"type":"integer","description":"Most commits to return. Default: 50."}},"required":["text"]},"annotations":{"readOnlyHint":true}}]}"#
+
+priv fn field(v: std.json.Value, name: str) -> str {
+    match v.get(name) ?? std.json.Value.Null { .Str { value } => value.clone(), _ => "" }
+}
+
+priv fn flag(v: std.json.Value, name: str) -> bool {
+    match v.get(name) ?? std.json.Value.Null { .Bool { value } => value, _ => false }
+}
+
+priv fn reply(id: str, body: str) -> () needs { std.sys.Stdio } fails { std.sys.IoError } {
+    std.sys.Stdio.write_out("{\"jsonrpc\":\"2.0\",\"id\":$id,\"result\":$body}\n")?
+}
+
+priv fn call(args: std.json.Value) -> str needs { std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } {
+    let limit: u64 = std.num.parse_u64((args.get("limit") ?? std.json.Value.Null).encode()) ?? 50u64
+    let dir: str = field(args, "repo")
+    let rev: str = field(args, "rev")
+    let q = Query {
+        dir: if dir.len() == 0u64 { "." } else { move dir }, rev: if rev.len() == 0u64 { "HEAD" } else { move rev },
+        text: field(args, "text"), fold: flag(args, "ignore_case"), within: field(args, "path"), limit: limit,
+        oldest_first: flag(args, "oldest_first"), form: .Json, quiet: true,
+    }
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(4096u64)
+    let bad: bool = false
+    try { let _ = answer(q, mut out)? } catch {
+        std.sys.IoError { path, .. } => { bad = true; out.clear(); out.push_str("Can't read or write $path") },
+        e => { bad = true; out.clear(); out.push_str(explain(e)) }
+    }
+    let text: std.bytes.Bytes = std.bytes.Bytes.with_capacity(out.len() + 64u64)
+    text.push_str("{\"content\":[{\"type\":\"text\",\"text\":")
+    std.json.push_str(mut text, std.text.from_utf8_lossy(out.view_of()))
+    text.push_str("}],\"isError\":$bad}")
+    std.text.from_utf8_lossy(text.view_of())
+}
+
+pub fn serve() -> () needs { std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } fails { std.sys.IoError } {
+    let input: std.bytes.Bytes = std.bytes.Bytes.with_capacity(65536u64)
+    loop {
+        let nl: u64 = input.view_of().find_byte(0u64, input.len(), '\n')
+        if nl == input.len() {
+            if input.len() > 16_000_000u64 { break }
+            if std.sys.Stdio.read_in(mut input)? == 0u64 { break }
+            continue
+        }
+        let v: std.json.Value = std.json.Value.parse_bytes(input.view_of()[0u64..nl]) ?? std.json.Value.Null
+        input.consume(nl + 1u64)
+        let method: str = field(v, "method")
+        let raw: std.json.Value = v.get("id") ?? std.json.Value.Null
+        if raw.is_null() { continue }
+        let id: str = raw.encode()
+        let params: std.json.Value = v.get("params") ?? std.json.Value.Null
+        if method == "initialize" {
+            let version: str = field(params, "protocolVersion")
+            if version.len() == 0u64 || version.len() > 20u64 || version.contains("\"") || version.contains("\\") { version = "2025-06-18" }
+            reply(id, "{\"protocolVersion\":\"$version\",\"capabilities\":{\"tools\":{}},\"serverInfo\":{\"name\":\"strata\",\"version\":\"0.1.0\"}}")?
+        } else if method == "ping" {
+            reply(id, "{}")?
+        } else if method == "tools/list" {
+            reply(id, TOOL)?
+        } else if method == "tools/call" && field(params, "name") == "text_history" {
+            reply(id, call(params.get("arguments") ?? std.json.Value.Null))?
+        } else {
+            std.sys.Stdio.write_out("{\"jsonrpc\":\"2.0\",\"id\":$id,\"error\":{\"code\":-32601,\"message\":\"Not supported\"}}\n")?
+        }
+    }
+}

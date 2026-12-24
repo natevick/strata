@@ -1,10 +1,7 @@
-/// Read-only access to a repository's packed objects from many threads at once.
-/// Packs and their indexes are mapped once; each thread owns a `Reader` with its own scratch
-/// space and delta-base cache, so readers never wait on each other.
 namespace strata
 
 @derive(Eq, Show, Copy)
-pub enum Bad { Pack, Index, Delta, Object, Missing, TooBig, Repo }
+pub enum Bad { Pack, Index, Delta, Object, Missing, TooBig, Repo, Revision, Usage }
 
 pub const COMMIT: u8 = 1u8
 pub const TREE: u8 = 2u8
@@ -20,21 +17,50 @@ pub struct Pack {
     pub data: [u8]
     pub idx: [u8]
     pub count: u64
-    /// Number given to this pack's first object. Object numbers run across all packs in order.
     pub first: u64
 }
 
-/// Objects are named by number: pack order, then position in that pack's sorted index.
 pub struct Store {
     pub packs: Vec<Pack>
     pub count: u64
+    pub loose: Loose
+    pub loose_first: u64
+    pub shallow: [u8]
 }
 
-/// The files a `Store` reads from. It must outlive the store.
-pub linear struct Maps { pub all: Vec<std.ReadMap> }
+pub struct Loose { pub ids: [u8], pub at: [(u64, u64)], pub data: [u8] }
+
+pub fn Loose.find(l: Loose, id: [u8]) -> u32 {
+    let lo: u64 = 0u64
+    let hi: u64 = l.ids.len / 20u64
+    while lo < hi {
+        let mid: u64 = (lo + hi) >> 1u64
+        let o: std.Ordering = std.bytes.cmp(l.ids[mid * 20u64..mid * 20u64 + 20u64], id)
+        if o is .Equal { return mid.to_u32() }
+        if o is .Less { lo = mid + 1u64 } else { hi = mid }
+    }
+    NONE
+}
+
+pub fn Store.is_cut(s: Store, id: [u8]) -> bool {
+    let i: u64 = 0u64
+    while i + 20u64 <= s.shallow.len {
+        if std.bytes.eq(s.shallow[i..i + 20u64], id) { return true }
+        i += 20u64
+    }
+    false
+}
+
+pub linear struct Maps {
+    pub all: Vec<std.ReadMap>
+    pub ids: Vec<u8>
+    pub at: Vec<(u64, u64)>
+    pub data: std.bytes.Bytes
+    pub shallow: Vec<u8>
+}
 
 pub fn Maps.close(move m: Maps) {
-    let Maps { all } = move m
+    let Maps { all, .. } = move m
     Vec.drain_with(move all) { move x => { std.ReadMap.close(move x) ?? () } }
 }
 
@@ -65,7 +91,6 @@ pub fn Pack.oid(p: Pack, i: u64) -> [u8] {
     x[at..at + 20u64]
 }
 
-/// Position of a 20-byte object id in this pack's index, or `NONE`.
 pub fn Pack.find(p: Pack, id: [u8]) -> u32 {
     let x: [u8] = p.idx
     let b: u64 = id[0].to_u64()
@@ -110,12 +135,45 @@ pub fn Pack.find(p: Pack, id: [u8]) -> u32 {
     NONE
 }
 
+pub fn Pack.lower(p: Pack, want: u64) -> u64 {
+    let b: u64 = want >> 56u64
+    let lo: u64 = if b == 0u64 { 0u64 } else { std.bytes.load_u32_be(p.idx, 4u64 + b * 4u64).to_u64() }
+    let hi: u64 = std.bytes.load_u32_be(p.idx, 8u64 + b * 4u64).to_u64()
+    while lo < hi && hi <= p.count {
+        let mid: u64 = lo + ((hi - lo) >> 1u64)
+        if std.bytes.load_u64_be(p.idx, 1032u64 + mid * 20u64) < want { lo = mid + 1u64 } else { hi = mid }
+    }
+    lo
+}
+
+pub fn Store.find_short(s: Store, want: u64) -> u32 {
+    let got: u32 = NONE
+    for p in s.packs {
+        let i: u64 = p.lower(want)
+        while i < p.count && std.bytes.load_u64_be(p.idx, 1032u64 + i * 20u64) == want {
+            let n: u32 = (p.first + i).to_u32()
+            if got == NONE { got = n } else if !std.bytes.eq(s.oid(got), s.oid(n)) { return NONE }
+            i += 1u64
+        }
+    }
+    let i: u64 = 0u64
+    while i < s.loose.ids.len {
+        if std.bytes.load_u64_be(s.loose.ids, i) == want {
+            let n: u32 = (s.loose_first + i / 20u64).to_u32()
+            if got == NONE { got = n } else if !std.bytes.eq(s.oid(got), s.oid(n)) { return NONE }
+        }
+        i += 20u64
+    }
+    got
+}
+
 pub fn Store.find(s: Store, id: [u8]) -> u32 {
     for p in s.packs {
         let at: u32 = p.find(id)
         if at != NONE { return (p.first + at.to_u64()).to_u32() }
     }
-    NONE
+    let at: u32 = s.loose.find(id)
+    if at == NONE { NONE } else { (s.loose_first + at.to_u64()).to_u32() }
 }
 
 pub fn Store.pack_of(s: Store, n: u32) -> u64 {
@@ -125,6 +183,10 @@ pub fn Store.pack_of(s: Store, n: u32) -> u64 {
 }
 
 pub fn Store.oid(s: Store, n: u32) -> [u8] {
+    if n.to_u64() >= s.loose_first {
+        let at: u64 = (n.to_u64() - s.loose_first) * 20u64
+        return s.loose.ids[at..at + 20u64]
+    }
     let k: u64 = s.pack_of(n)
     s.packs[k].oid(n.to_u64() - s.packs[k].first)
 }
@@ -132,7 +194,6 @@ pub fn Store.oid(s: Store, n: u32) -> [u8] {
 @derive(Copy)
 pub struct Head { pub kind: u8, pub size: u64, pub body: u64, pub base: u64 }
 
-/// Reads the type, size and delta base of the entry at `at`.
 pub fn Pack.head(p: Pack, at: u64) -> Head fails { Bad } {
     let d: [u8] = p.data
     if at + 32u64 > d.len { fail Bad.Pack }
@@ -172,8 +233,30 @@ pub fn Pack.head(p: Pack, at: u64) -> Head fails { Bad } {
     Head { kind: kind, size: size, body: pos, base: base }
 }
 
-/// The type of an object once its delta chain is resolved, without inflating anything.
+priv fn unwrap(s: Store, n: u32, most: u64, mut out: Vec<u8>) -> () fails { Bad } {
+    let span: (u64, u64) = s.loose.at[n.to_u64() - s.loose_first]
+    let opts = std.compress.deflate.Options { max_out: most, max_blocks: 100_000_000u64 }
+    let d: [u8] = s.loose.data[span.0..span.1]
+    try {
+        if most <= 64u64 { let _ = std.compress.deflate.inflate_zlib_prefix_into(d, opts, mut out)? }
+        else { let _ = std.compress.deflate.inflate_zlib_into(d, opts, mut out)? }
+    } catch { _ => { fail Bad.Object } }
+}
+
+priv fn loose_kind(d: [u8]) -> u8 {
+    if starts(d, 0u64, b"commit ") { COMMIT }
+    else if starts(d, 0u64, b"tree ") { TREE }
+    else if starts(d, 0u64, b"blob ") { BLOB }
+    else if starts(d, 0u64, b"tag ") { TAG }
+    else { 0u8 }
+}
+
 pub fn Store.kind(s: Store, n: u32) -> u8 fails { Bad } {
+    if n.to_u64() >= s.loose_first {
+        let out: Vec<u8> = Vec.new<u8>()
+        unwrap(s, n, 32u64, mut out)?
+        return loose_kind(out.view_of())
+    }
     let k: u64 = s.pack_of(n)
     let at: u64 = s.packs[k].offset(n.to_u64() - s.packs[k].first)?
     let h: Head = s.packs[k].head(at)?
@@ -188,7 +271,6 @@ pub fn Store.kind(s: Store, n: u32) -> u8 fails { Bad } {
 
 priv const SLOTS: u64 = 4096u64
 
-/// One thread's working memory.
 pub struct Reader {
     priv scratch: std.compress.deflate.InflateScratch
     priv delta: Vec<u8>
@@ -200,6 +282,7 @@ pub struct Reader {
     priv hand: u64
     priv chain: Vec<Head>
     priv spots: Vec<u64>
+    priv spare: Vec<Vec<u8>>
 }
 
 pub fn Reader.new(budget: u64) -> Reader {
@@ -214,7 +297,7 @@ pub fn Reader.new(budget: u64) -> Reader {
     Reader {
         scratch: std.compress.deflate.InflateScratch.new(), delta: Vec.new<u8>(),
         keys: move keys, kinds: move kinds, slots: move slots, held: 0u64, budget: budget, hand: 0u64,
-        chain: Vec.new<Head>(), spots: Vec.new<u64>(),
+        chain: Vec.new<Head>(), spots: Vec.new<u64>(), spare: Vec.new<Vec<u8>>(),
     }
 }
 
@@ -224,18 +307,25 @@ priv fn slot_for(pack: u64, at: u64) -> u64 {
 
 priv fn key_for(pack: u64, at: u64) -> u64 { (at << 8u64) | (pack & 0xFFu64) }
 
-/// Puts a finished object in the cache, throwing out others when over budget.
+priv fn Reader.recycle(mut r: Reader, move b: Vec<u8>) {
+    if b.cap() >= 1024u64 && b.cap() <= 4_194_304u64 && r.spare.len() < 32u64 { r.spare.push(move b) }
+}
+
+priv fn Reader.buffer(mut r: Reader) -> Vec<u8> { r.spare.pop() ?? Vec.new<u8>() }
+
 priv fn Reader.keep(mut r: Reader, slot: u64, key: u64, kind: u8, move body: Vec<u8>) {
     r.held -= r.slots[slot].len()
     r.held += body.len()
-    r.slots[slot] = move body
+    let old: Vec<u8> = std.mem.replace(mut r.slots[slot], move body)
+    r.recycle(move old)
     r.keys[slot] = key
     r.kinds[slot] = kind
     while r.held > r.budget {
         r.hand = (r.hand + 1u64) & (SLOTS - 1u64)
         if r.hand != slot && r.slots[r.hand].len() > 0u64 {
             r.held -= r.slots[r.hand].len()
-            r.slots[r.hand] = Vec.new<u8>()
+            let gone: Vec<u8> = std.mem.take(mut r.slots[r.hand])
+            r.recycle(move gone)
             r.keys[r.hand] = 0u64
         } else if r.hand == slot && r.held == r.slots[slot].len() {
             break
@@ -270,7 +360,6 @@ priv fn varint(d: [u8], mut at: u64) -> u64 fails { Bad } {
     v
 }
 
-/// Rebuilds an object from its base and a delta.
 pub fn patch(base: [u8], d: [u8], mut out: Vec<u8>) -> () fails { Bad } {
     let at: u64 = 0u64
     if varint(d, mut at)? != base.len { fail Bad.Delta }
@@ -305,9 +394,17 @@ pub fn patch(base: [u8], d: [u8], mut out: Vec<u8>) -> () fails { Bad } {
     if out.len() != size { fail Bad.Delta }
 }
 
-/// Reads object `n` into `out` and returns its type.
 pub fn Reader.read(mut r: Reader, s: Store, n: u32, mut out: Vec<u8>) -> u8 fails { Bad } {
     if n.to_u64() >= s.count { fail Bad.Missing }
+    if n.to_u64() >= s.loose_first {
+        let whole: Vec<u8> = Vec.new<u8>()
+        unwrap(s, n, MAX_OBJECT, mut whole)?
+        let nul: u64 = whole.view_of().find_byte(0u64, whole.len(), 0u8)
+        if nul >= whole.len() { fail Bad.Object }
+        out.clear()
+        out.push_bytes(whole.view_of()[nul + 1u64..whole.len()])
+        return loose_kind(whole.view_of())
+    }
     let k: u64 = s.pack_of(n)
     let p: view Pack = s.packs[k]
     let at: u64 = p.offset(n.to_u64() - p.first)?
@@ -337,28 +434,33 @@ pub fn Reader.read(mut r: Reader, s: Store, n: u32, mut out: Vec<u8>) -> u8 fail
         out.push_bytes(r.slots[from].view_of())
         return kind
     }
+    let a: Vec<u8> = r.buffer()
+    let b: Vec<u8> = r.buffer()
     let i: u64 = r.chain.len()
-    if from == NONE.to_u64() {
+    let cached: bool = from != NONE.to_u64()
+    if !cached {
         i -= 1u64
-        let body: Vec<u8> = Vec.new<u8>()
-        inflate(p, r.chain[i], mut r.scratch, mut body)?
-        if i == 0u64 && r.spots.len() == 1u64 && body.len() > (r.budget >> 2u64) {
-            out.clear()
-            out.push_bytes(body.view_of())
-            return kind
-        }
-        from = slot_for(k, r.spots[i])
-        r.keep(from, key_for(k, r.spots[i]), kind, move body)
+        inflate(p, r.chain[i], mut r.scratch, mut a)?
     }
     while i > 0u64 {
         i -= 1u64
         inflate(p, r.chain[i], mut r.scratch, mut r.delta)?
-        let body: Vec<u8> = Vec.new<u8>()
-        patch(r.slots[from].view_of(), r.delta.view_of(), mut body)?
-        from = slot_for(k, r.spots[i])
-        r.keep(from, key_for(k, r.spots[i]), kind, move body)
+        if cached {
+            patch(r.slots[from].view_of(), r.delta.view_of(), mut b)?
+            cached = false
+        } else {
+            patch(a.view_of(), r.delta.view_of(), mut b)?
+        }
+        std.mem.swap(mut a, mut b)
     }
     out.clear()
-    out.push_bytes(r.slots[from].view_of())
+    out.push_bytes(a.view_of())
+    r.recycle(move b)
+    if a.len() <= (r.budget >> 2u64) {
+        let at: u64 = r.spots[0u64]
+        r.keep(slot_for(k, at), key_for(k, at), kind, move a)
+    } else {
+        r.recycle(move a)
+    }
     kind
 }

@@ -1,15 +1,12 @@
-/// The commit graph, and the order `git log` would show it in.
 namespace strata
 
-/// Commits in `git log` order from one tip. A commit's id is its place in that order.
 pub struct History {
-    /// Object number of each commit, and of its tree.
     pub object: Vec<u32>
     pub tree: Vec<u32>
     pub date: Vec<u64>
-    /// Parents of commit `i` are `parents[first[i]..first[i + 1]]`, as ids.
     pub first: Vec<u32>
     pub parents: Vec<u32>
+    pub reach: u64
 }
 
 pub fn History.len(h: History) -> u64 { h.object.len() }
@@ -33,14 +30,12 @@ pub fn from_hex(text: [u8]) -> [u8; 20] fails { Bad } {
     id
 }
 
-/// Flat batches of parsed commits: `[object, tree, date, parent count, parents..]`.
 priv struct Batch { rows: Vec<u64> }
 
 pub fn starts(d: [u8], at: u64, word: [u8]) -> bool {
     at + word.len <= d.len && std.bytes.eq(d[at..at + word.len], word)
 }
 
-/// The committer time: the number after the last `>` on the committer line.
 pub fn stamp(line: [u8]) -> u64 {
     let at: u64 = line.len
     while at > 0u64 && line[at - 1u64] != '>' { at -= 1u64 }
@@ -61,10 +56,12 @@ priv fn parse_commit(s: Store, n: u32, d: [u8], mut rows: Vec<u64>) -> () fails 
     let date_at: u64 = rows.len()
     rows.push(0u64)
     rows.push(0u64)
+    let cut: bool = s.shallow.len > 0u64 && s.is_cut(s.oid(n))
     let at: u64 = 46u64
     while at < d.len && d[at] != '\n' {
         let end: u64 = d.find_byte(at, d.len, '\n')
         if starts(d, at, b"parent ") {
+            if cut { at = end + 1u64; continue }
             let p: u32 = s.find(from_hex(d[at + 7u64..end])?)
             rows.push(p.to_u64())
             rows[date_at + 1u64] += 1u64
@@ -92,14 +89,12 @@ priv fn load_some(s: Store, next: std.sync.Atomic<u64>) -> Batch fails { Bad } {
     Batch { rows: move rows }
 }
 
-/// Every worker number, for handing one long job to each thread.
 pub fn crew(most: u64) -> Vec<u64> needs { std.tasks.Tasks } {
     let ids: Vec<u64> = Vec.new<u64>()
     for i in 0u64..std.num.min<u64>(most, std.tasks.Tasks.width()) { ids.push(i) }
     ids
 }
 
-/// A queue that hands back the newest commit, and the earliest added among equals.
 priv struct Queue { heap: Vec<(u64, u64, u32)>, added: u64 }
 
 priv fn before(a: (u64, u64, u32), b: (u64, u64, u32)) -> bool {
@@ -142,10 +137,8 @@ priv fn Queue.pop(mut q: Queue) -> u32 {
     top.2
 }
 
-/// Orders the commits reachable from `tip` the way `git log` does.
-pub fn order(tip: u32, date: Vec<u64>, first: Vec<u32>, parents: Vec<u32>) -> Vec<u32> {
-    let seen: Vec<u8> = Vec.filled<u8>(date.len(), 0u8)
-    let out: Vec<u32> = Vec.with_capacity<u32>(date.len())
+pub fn order(tip: u32, date: Vec<u64>, first: Vec<u32>, parents: Vec<u32>, mut seen: Vec<u8>, mut out: Vec<u32>) {
+    if seen[tip.to_u64()] != 0u8 { return }
     let q = Queue { heap: Vec.new<(u64, u64, u32)>(), added: 0u64 }
     q.push(date[tip.to_u64()], tip)
     seen[tip.to_u64()] = 1u8
@@ -160,10 +153,9 @@ pub fn order(tip: u32, date: Vec<u64>, first: Vec<u32>, parents: Vec<u32>) -> Ve
             }
         }
     }
-    out
 }
 
-pub fn History.load(s: Store, tip: u32) -> History needs { std.tasks.Tasks } fails { Bad } {
+pub fn History.load(s: Store, tip: u32, others: Vec<u32>) -> History needs { std.tasks.Tasks } fails { Bad } {
     let next = std.sync.Atomic.new(0u64)
     let batches: Vec<Result<Batch, Bad>> = std.tasks.par_map(crew(64u64), { _ => try load_some(s, next) })
     let place: Vec<u32> = Vec.filled<u32>(s.count, NONE)
@@ -200,13 +192,17 @@ pub fn History.load(s: Store, tip: u32) -> History needs { std.tasks.Tasks } fai
     }
     first.push(parents.len().to_u32())
     if place[tip.to_u64()] == NONE { fail Bad.Missing }
-    let line: Vec<u32> = order(place[tip.to_u64()], date, first, parents)
+    let line: Vec<u32> = Vec.with_capacity<u32>(n)
+    let seen: Vec<u8> = Vec.filled<u8>(n, 0u8)
+    order(place[tip.to_u64()], date, first, parents, mut seen, mut line)
+    let reach: u64 = line.len()
+    for o in others { if place[o.to_u64()] != NONE { order(place[o.to_u64()], date, first, parents, mut seen, mut line) } }
     let id: Vec<u32> = Vec.filled<u32>(n, NONE)
     for i in 0u64..line.len() { id[line[i].to_u64()] = i.to_u32() }
     let h = History {
         object: Vec.with_capacity<u32>(line.len()), tree: Vec.with_capacity<u32>(line.len()),
         date: Vec.with_capacity<u64>(line.len()), first: Vec.with_capacity<u32>(line.len() + 1u64),
-        parents: Vec.with_capacity<u32>(line.len() * 2u64),
+        parents: Vec.with_capacity<u32>(line.len() * 2u64), reach: reach,
     }
     for c in line {
         let at: u64 = spots[c.to_u64()]

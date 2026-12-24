@@ -1,5 +1,3 @@
-/// Git's rename detection, step for step, so that a moved file isn't taken for a change.
-/// Follows `diffcore-rename.c` and `diffcore-delta.c` with their default settings.
 namespace strata
 
 priv const MAX_SCORE: u64 = 60_000u64
@@ -9,12 +7,10 @@ priv const LIMIT: u64 = 1000u64
 priv const BUCKETS: u64 = 107_927u64
 priv const KEEP: u64 = 4u64
 
-/// One side of a possible rename.
 priv struct Side {
     change: u32
     mode: u32
     size: u64
-    /// How many bytes fall under each chunk hash, by rising hash.
     chunks: Vec<(u32, u32)>
     ready: bool
     used: bool
@@ -89,7 +85,6 @@ pub fn basename(p: [u8]) -> [u8] {
 @derive(Copy)
 priv struct Score { src: u32, dst: u32, score: u32, name: u32 }
 
-/// Sorts better matches first, and unused places (`dst == NONE`) last.
 priv fn worse(a: Score, b: Score) -> bool {
     if a.dst == NONE { return b.dst != NONE }
     if b.dst == NONE { return false }
@@ -107,7 +102,6 @@ priv fn fill(mut side: Side, new: bool, c: Changes, mut r: Reader, s: Store, mut
     side.chunks = chunk(buf.view_of())
 }
 
-/// For each change, the change it is one rename with, or `NONE`.
 pub fn renames(c: Changes, mut r: Reader, s: Store) -> Vec<u32> fails { Bad } {
     let mate: Vec<u32> = Vec.filled<u32>(c.all.len(), NONE)
     let src: Vec<Side> = Vec.new<Side>()
@@ -122,7 +116,6 @@ pub fn renames(c: Changes, mut r: Reader, s: Store) -> Vec<u32> fails { Bad } {
     }
     if src.len() == 0u64 || dst.len() == 0u64 { return mate }
 
-    // Files with the same content come first, preferring one with the same name.
     let same: std.Map<u64, Vec<u32>> = std.Map.new<u64, Vec<u32>>()
     for i in 0u64..src.len() {
         let key: u64 = std.bytes.load_u64_le(c.all[src[i].change.to_u64()].old, 0u64)
@@ -159,7 +152,6 @@ pub fn renames(c: Changes, mut r: Reader, s: Store) -> Vec<u32> fails { Bad } {
         }
     }
 
-    // Then files whose name is the only one of its kind on both sides.
     let buf: Vec<u8> = Vec.new<u8>()
     let from_name: std.Map<Vec<u8>, u32> = std.Map.new<Vec<u8>, u32>()
     let to_name: std.Map<Vec<u8>, u32> = std.Map.new<Vec<u8>, u32>()
@@ -188,7 +180,6 @@ pub fn renames(c: Changes, mut r: Reader, s: Store) -> Vec<u32> fails { Bad } {
         found += 1u64
     }
 
-    // Then everything left against everything left, unless that is too much work.
     let left: Vec<u32> = Vec.new<u32>()
     for i in 0u64..src.len() { if !src[i].used { left.push(i.to_u32()) } }
     let open: u64 = dst.len() - found

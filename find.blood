@@ -1,0 +1,211 @@
+namespace strata
+
+@derive(Eq, Copy)
+pub enum Form { Human, Color, Json, Hash }
+
+pub struct Query {
+    pub dir: str = "."
+    pub rev: str = "HEAD"
+    pub text: str = ""
+    pub fold: bool = false
+    pub within: str = ""
+    pub limit: u64 = 0u64
+    pub oldest_first: bool = false
+    pub form: Form = .Human
+    pub index: str = ""
+    pub rebuild: bool = false
+    pub quiet: bool = false
+}
+
+@derive(Copy)
+pub struct Summary { pub hits: u64, pub checked: u64, pub commits: u64, pub built_ms: u64, pub search_us: u64 }
+
+priv fn index_path(q: Query, repo: Repo) -> str { if q.index.len() > 0u64 { q.index.clone() } else { "${repo.common}/strata/index" } }
+
+priv fn save(path: str, own_dir: bool, repo: Repo, parts: Vec<std.bytes.Bytes>) -> () needs { std.sys.Fs } fails { std.sys.IoError } {
+    if own_dir && !(std.sys.Fs.exists("${repo.common}/strata")?) { std.sys.Fs.create_dir_mode("${repo.common}/strata", 0o755u32)? }
+    let temp: str = "$path.${std.perf.now_ns()}.tmp"
+    let fd = std.sys.Fs.open(temp, std.sys.OpenHow.Truncate)?
+    defer std.sys.Fs.close_quiet(move fd)
+    errdefer std.sys.Fs.remove(temp) ?? ()
+    for p in parts { std.sys.Fs.write_all(fd, p.view_of())? }
+    std.sys.Fs.rename(temp, path)?
+}
+
+priv fn usable(d: [u8], s: Store, tip: u32) -> bool {
+    let ix = Index.over(d) ?? { return false }
+    if ix.cut != std.hash.wyhash(s.shallow, 1u64) { return false }
+    (Graph.from(s, ix, tip) ?? { return false }) is .Some(_)
+}
+
+pub fn build_index(q: Query, repo: Repo, refs: Refs, s: Store, tip: u32) -> () needs { std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } fails { Bad, std.sys.IoError } {
+    if !q.quiet { std.sys.Stdio.eprintln("strata: indexing every change in this repository, once") }
+    let r = Reader.new(1_000_000u64)
+    let others: Vec<u32> = Vec.new<u32>()
+    for id in refs.ids {
+        let c: u32 = peel(mut r, s, s.find(id))?
+        if c != NONE { others.push(c) }
+    }
+    let h = History.load(s, tip, others)?
+    save(index_path(q, repo), q.index.len() == 0u64, repo, build(s, h)?)?
+}
+
+pub fn answer(q: Query, mut out: std.bytes.Bytes) -> Summary needs { std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } fails { Bad, std.sys.IoError } {
+    if q.text.len() == 0u64 { fail Bad.Usage }
+    let t0: u64 = std.perf.now_ns()
+    let repo = Repo.find(q.dir)?
+    let maps = Maps.open(repo)?
+    defer Maps.close(move maps)
+    let s = Store.over(maps)?
+    let refs = Refs.read(repo)
+    let tip: u32 = resolve(repo, refs, s, q.rev)?
+    let path: str = index_path(q, repo)
+    let good: bool = false
+    if !q.rebuild && (std.sys.Fs.exists(path) ?? false) {
+        let old = std.sys.Fs.mmap_ro_os(std.path.OsPath.from_str(path))?
+        good = usable(old.view_of(), s, tip)
+        std.ReadMap.close(move old) ?? ()
+    }
+    let t1: u64 = std.perf.now_ns()
+    if !good { build_index(q, repo, refs, s, tip)? }
+    let t2: u64 = std.perf.now_ns()
+    let map = std.sys.Fs.mmap_ro_os(std.path.OsPath.from_str(path))?
+    defer std.ReadMap.close(move map) ?? ()
+    let ix = Index.over(map.view_of())?
+    let .Some(g) = Graph.from(s, ix, tip)? else { fail Bad.Index }
+    let sum = look(q, s, ix, g, mut out)?
+    sum.built_ms = (t2 - t1) / 1_000_000u64
+    sum.search_us = (std.perf.now_ns() - t0 - (t2 - t1)) / 1000u64
+    sum
+}
+
+pub fn search(q: Query, s: Store, ix: Index, g: Graph, mut checked: u64) -> Vec<Hit> needs { std.tasks.Tasks } fails { Bad } {
+    let needle = Needle.new(q.text, q.fold)
+    let spots: Vec<Spot> = Vec.new<Spot>()
+    for x in ix.spots(needle) { if g.place(x.commit) != NONE { spots.push(x) } }
+    for i in 0u64..g.fresh.len() {
+        spots.push(Spot { commit: (ix.commits + i).to_u32(), from: 0u32, to: NONE, pairs: 0u64 })
+    }
+    let w = Work.of(move spots, s, ix, g.fresh)
+    checked = w.commit.len()
+    let hits: Vec<Hit> = w.run(s, ix, needle)?
+    if q.within.len() > 0u64 {
+        let base: [u8] = q.within
+        for h in mut hits { h.files.retain({ f => inside(f.path.view_of(), base) || inside(f.was.view_of(), base) }) }
+        hits.retain({ h => h.files.len() > 0u64 })
+    }
+    hits.sort_by_key({ h => g.place(h.commit) })
+    if q.oldest_first { hits.reverse() }
+    if q.limit > 0u64 && hits.len() > q.limit { hits.truncate(q.limit) }
+    hits
+}
+
+priv fn inside(p: [u8], base: [u8]) -> bool {
+    let n: u64 = base.len
+    if n > 0u64 && base[n - 1u64] == '/' { n -= 1u64 }
+    p.len >= n && std.bytes.eq(p[0u64..n], base[0u64..n]) && (p.len == n || p[n] == '/')
+}
+
+priv struct Label { who: Vec<u8>, day: str, title: Vec<u8> }
+
+priv fn label(d: [u8]) -> Label {
+    let l = Label { who: Vec.new<u8>(), day: "", title: Vec.new<u8>() }
+    let at: u64 = 0u64
+    while at < d.len && d[at] != '\n' {
+        let end: u64 = d.find_byte(at, d.len, '\n')
+        if starts(d, at, b"author ") {
+            let mail: u64 = d.find(at, end, b" <")
+            l.who.push_bytes(d[at + 7u64..std.num.max<u64>(mail, at + 7u64)])
+            l.day = day(stamp(d[at..end]))
+        }
+        at = end + 1u64
+    }
+    while at < d.len && d[at] == '\n' { at += 1u64 }
+    if at < d.len { l.title.push_bytes(d[at..d.find_byte(at, d.len, '\n')]) }
+    l
+}
+
+pub fn day(t: u64) -> str {
+    let d: std.time.Date = std.time.civil_from_days((std.num.min<u64>(t, 200_000_000_000u64) / 86_400u64).to_i64())
+    "$d"
+}
+
+priv fn look(q: Query, s: Store, ix: Index, g: Graph, mut out: std.bytes.Bytes) -> Summary needs { std.tasks.Tasks } fails { Bad } {
+    let checked: u64 = 0u64
+    let hits: Vec<Hit> = search(q, s, ix, g, mut checked)?
+    let r = Reader.new(8_000_000u64)
+    let buf: Vec<u8> = Vec.new<u8>()
+    let color: bool = q.form == Form.Color
+    let dim: str = if color { "\u{1b}[2m" } else { "" }
+    let gold: str = if color { "\u{1b}[33m" } else { "" }
+    let up: str = if color { "\u{1b}[32m" } else { "" }
+    let down: str = if color { "\u{1b}[31m" } else { "" }
+    let off: str = if color { "\u{1b}[0m" } else { "" }
+    if q.form == Form.Json { out.push_str("[") }
+    for i in 0u64..hits.len() {
+        let id: [u8] = s.oid(hits[i].object)
+        if q.form == Form.Hash {
+            push_id(id, mut out)
+            out.push_byte('\n')
+            continue
+        }
+        let _ = r.read(s, hits[i].object, mut buf)?
+        let l = label(buf.view_of())
+        if q.form == Form.Json {
+            out.push_str(if i == 0u64 { "\n" } else { ",\n" })
+            out.push_str("{\"commit\":\"")
+            push_id(id, mut out)
+            out.push_str("\",\"date\":\"${l.day}\",\"author\":")
+            std.json.push_str(mut out, std.text.from_utf8_lossy(l.who.view_of()))
+            out.push_str(",\"subject\":")
+            std.json.push_str(mut out, std.text.from_utf8_lossy(l.title.view_of()))
+            out.push_str(",\"files\":[")
+            for k in 0u64..hits[i].files.len() {
+                let f: view Touched = hits[i].files[k]
+                out.push_str(if k == 0u64 { "{\"path\":" } else { ",{\"path\":" })
+                std.json.push_str(mut out, std.text.from_utf8_lossy(f.path.view_of()))
+                if f.was.len() > 0u64 {
+                    out.push_str(",\"renamed_from\":")
+                    std.json.push_str(mut out, std.text.from_utf8_lossy(f.was.view_of()))
+                }
+                out.push_str(",\"before\":${f.before},\"after\":${f.after}}")
+            }
+            out.push_str("]}")
+            continue
+        }
+        out.push_str(gold)
+        let short: std.bytes.Bytes = std.bytes.Bytes.with_capacity(40u64)
+        push_id(id, mut short)
+        out.push_bytes(short.view_range(0u64, 10u64))
+        out.push_str("$off  ${l.day}  ")
+        out.push_bytes(l.title.view_of())
+        out.push_str("  $dim")
+        out.push_bytes(l.who.view_of())
+        out.push_str("$off\n")
+        for k in 0u64..hits[i].files.len() {
+            let f: view Touched = hits[i].files[k]
+            if k == 6u64 && hits[i].files.len() > 8u64 {
+                out.push_str("    $dim… and ${hits[i].files.len() - k} more files$off\n")
+                break
+            }
+            out.push_str(if f.after > f.before { "    $up" } else { "    $down" })
+            out.push_str("${f.before} → ${f.after}$off  ")
+            out.push_bytes(f.path.view_of())
+            if f.was.len() > 0u64 {
+                out.push_str("  $dim(was ")
+                out.push_bytes(f.was.view_of())
+                out.push_str(")$off")
+            }
+            out.push_byte('\n')
+        }
+    }
+    if q.form == Form.Json { out.push_str("\n]\n") }
+    Summary { hits: hits.len(), checked: checked, commits: g.reach, built_ms: 0u64, search_us: 0u64 }
+}
+
+pub fn push_id(id: [u8], mut out: std.bytes.Bytes) {
+    for i in 0u64..20u64 {
+        out.push_byte(b"0123456789abcdef"[(id[i] >> 4u8).to_u64()])
+        out.push_byte(b"0123456789abcdef"[(id[i] & 15u8).to_u64()])
+    }
+}

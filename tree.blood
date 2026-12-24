@@ -1,11 +1,9 @@
-/// What changed between two trees, in git's order.
 namespace strata
 
 @derive(Copy)
 pub struct Change {
     pub old: [u8; 20]
     pub new: [u8; 20]
-    /// File modes. Zero means the file isn't on that side.
     pub old_mode: u32
     pub new_mode: u32
     pub path_at: u32
@@ -52,7 +50,6 @@ priv fn entry(d: [u8], at: u64) -> Entry fails { Bad } {
     Entry { mode: mode, name: name, name_end: end, next: end + 21u64 }
 }
 
-/// Tree order, where a directory sorts as if its name ended in a slash.
 priv fn compare(a: [u8], x: Entry, b: [u8], y: Entry) -> i32 {
     let p: [u8] = a[x.name..x.name_end]
     let q: [u8] = b[y.name..y.name_end]
@@ -178,7 +175,6 @@ priv fn Changes.walk(mut c: Changes, mut r: Reader, s: Store, old: u32, new: u32
     c.spare.push(move right)
 }
 
-/// Fills `c` with the files that differ. `NONE` stands for an empty tree.
 pub fn Changes.between(mut c: Changes, mut r: Reader, s: Store, old: u32, new: u32) -> () fails { Bad } {
     c.all.clear()
     c.paths.clear()
@@ -186,7 +182,6 @@ pub fn Changes.between(mut c: Changes, mut r: Reader, s: Store, old: u32, new: u
     if old != new { c.walk(mut r, s, old, new, 0u64)? }
 }
 
-/// Fills `c` with what commit `id` changed. Merges change nothing, as in `git log`.
 pub fn Changes.of(mut c: Changes, mut r: Reader, s: Store, h: History, id: u64) -> () fails { Bad } {
     let a: u64 = h.first[id].to_u64()
     let b: u64 = h.first[id + 1u64].to_u64()
@@ -199,7 +194,6 @@ pub fn Changes.of(mut c: Changes, mut r: Reader, s: Store, h: History, id: u64) 
     c.between(mut r, s, old, h.tree[id])?
 }
 
-/// Reads one side of a change the way git's diff sees it.
 pub fn content(mut r: Reader, s: Store, id: [u8; 20], mode: u32, mut out: Vec<u8>) -> () fails { Bad } {
     out.clear()
     if mode == 0u32 { return }

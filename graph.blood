@@ -1,0 +1,81 @@
+namespace strata
+
+pub struct Graph {
+    pub rank: Vec<u32>
+    pub fresh: Vec<u32>
+    pub reach: u64
+}
+
+pub fn Graph.from(s: Store, ix: Index, tip: u32) -> Option<Graph> fails { Bad } {
+    let id: u32 = ix.find(s.oid(tip))
+    if id == 0u32 { return .Some(Graph { rank: Vec.new<u32>(), fresh: Vec.new<u32>(), reach: ix.reach }) }
+    let most: u64 = std.num.max<u64>(500u64, ix.commits / 100u64)
+    let r = Reader.new(16_000_000u64)
+    let buf: Vec<u8> = Vec.new<u8>()
+    let fresh: Vec<u32> = Vec.new<u32>()
+    let links: Vec<Vec<u32>> = Vec.new<Vec<u32>>()
+    let when: Vec<u64> = Vec.new<u64>()
+    let place: std.Map<u32, u32> = std.Map.new<u32, u32>()
+    if id == NONE {
+        fresh.push(tip)
+        let _ = place.insert(tip, ix.commits.to_u32())
+        id = ix.commits.to_u32()
+    }
+    let i: u64 = 0u64
+    while i < fresh.len() {
+        if fresh.len() > most { return .None }
+        let o = origin(mut r, s, fresh[i], mut buf)?
+        when.push(committed(buf.view_of()))
+        let mine: Vec<u32> = Vec.new<u32>()
+        for p in o.parents {
+            if p == NONE { fail Bad.Missing }
+            let old: u32 = ix.find(s.oid(p))
+            if old != NONE { mine.push(old) }
+            else if place.get_cloned(p) is .Some(x) { mine.push(x) }
+            else {
+                let x: u32 = (ix.commits + fresh.len()).to_u32()
+                let _ = place.insert(p, x)
+                fresh.push(p)
+                mine.push(x)
+            }
+        }
+        links.push(move mine)
+        i += 1u64
+    }
+    let n: u64 = ix.commits + fresh.len()
+    let date: Vec<u64> = Vec.with_capacity<u64>(n)
+    let first: Vec<u32> = Vec.with_capacity<u32>(n + 1u64)
+    let parents: Vec<u32> = Vec.with_capacity<u32>(ix.links + fresh.len() * 2u64)
+    for c in 0u64..ix.commits {
+        date.push(ix.date(c))
+        first.push(ix.first(c).to_u32())
+    }
+    for k in 0u64..ix.links { parents.push(ix.link(k)) }
+    for c in 0u64..fresh.len() {
+        date.push(when[c])
+        first.push(parents.len().to_u32())
+        for p in links[c] { parents.push(p) }
+    }
+    first.push(parents.len().to_u32())
+    let seen: Vec<u8> = Vec.filled<u8>(n, 0u8)
+    let line: Vec<u32> = Vec.with_capacity<u32>(n)
+    order(id, date, first, parents, mut seen, mut line)
+    let rank: Vec<u32> = Vec.filled<u32>(n, NONE)
+    for k in 0u64..line.len() { rank[line[k].to_u64()] = k.to_u32() }
+    .Some(Graph { rank: move rank, fresh: move fresh, reach: line.len() })
+}
+
+pub fn Graph.place(g: Graph, commit: u32) -> u32 {
+    if g.rank.len() > 0u64 { return g.rank[commit.to_u64()] }
+    if commit.to_u64() < g.reach { commit } else { NONE }
+}
+
+pub fn committed(d: [u8]) -> u64 {
+    let at: u64 = 0u64
+    while at < d.len && d[at] != '\n' {
+        let end: u64 = d.find_byte(at, d.len, '\n')
+        if starts(d, at, b"committer ") { return stamp(d[at..end]) }
+        at = end + 1u64
+    }
+    0u64
+}

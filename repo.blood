@@ -1,39 +1,206 @@
-/// Finding a repository on disk and opening everything in it.
 namespace strata
 
-pub fn git_dir(at: str) -> str needs { std.sys.Fs } fails { Bad } {
-    for tail in ["/.git", ""] {
-        let dir: str = "$at$tail"
-        if std.sys.Fs.exists("$dir/objects") ?? false { return dir }
+pub struct Repo { pub git: str, pub common: str }
+
+priv fn text_of(path: str) -> Option<str> needs { std.sys.Fs } {
+    try { .Some(std.sys.Fs.read_text(path)?.trim().clone()) } catch { _ => .None }
+}
+
+priv fn under(base: str, path: str) -> str { if path.starts_with("/") { path.clone() } else { "$base/$path" } }
+
+pub fn Repo.find(at: str) -> Repo needs { std.sys.Fs } fails { Bad } {
+    let here: str = at.clone()
+    for _i in 0u64..64u64 {
+        for dir in ["$here/.git", here.clone()] {
+            let git: str = dir.clone()
+            if dir.ends_with(".git") {
+                if text_of(dir) is .Some(t) {
+                    if t.starts_with("gitdir: ") { git = under(here, t[8u64..t.len()].clone()) }
+                }
+            }
+            if !(std.sys.Fs.exists("$git/HEAD") ?? false) { continue }
+            let common: str = if text_of("$git/commondir") is .Some(t) { under(git, t) } else { git.clone() }
+            if std.sys.Fs.exists("$common/objects") ?? false { return Repo { git: move git, common: move common } }
+        }
+        here = "$here/.."
     }
     fail Bad.Repo
 }
 
-pub fn Maps.open(dir: str) -> Maps needs { std.sys.Fs } fails { Bad, std.sys.IoError } {
-    let names: Vec<str> = Vec.new<str>()
-    for e in std.sys.Fs.list("$dir/objects/pack")? {
-        if e.name.ends_with(".pack") {
-            names.push(e.name[0u64..e.name.len() - 5u64].clone())
+priv fn object_dirs(common: str) -> Vec<str> needs { std.sys.Fs } {
+    let dirs: Vec<str> = Vec.new<str>()
+    dirs.push("$common/objects")
+    let i: u64 = 0u64
+    while i < dirs.len() && dirs.len() < 64u64 {
+        let base: str = dirs[i].clone()
+        if text_of("$base/info/alternates") is .Some(t) {
+            for line in std.text.split_views(t, "\n") {
+                if line.len() > 0u64 && !line.starts_with("#") { dirs.push(under(base, line.to_owned())) }
+            }
         }
+        i += 1u64
     }
-    names.sort()
-    let all: Vec<std.ReadMap> = Vec.new_linear<std.ReadMap>()
-    errdefer Maps.close(Maps { all: move all })
-    for n in names {
-        all.push_linear(std.sys.Fs.mmap_ro_os(std.path.OsPath.from_str("$dir/objects/pack/$n.idx"))?)
-        all.push_linear(std.sys.Fs.mmap_ro_os(std.path.OsPath.from_str("$dir/objects/pack/$n.pack"))?)
-    }
-    Maps { all: move all }
+    dirs
 }
 
-pub fn Store.over(maps: Maps) -> Store fails { Bad } {
+pub fn Maps.open(repo: Repo) -> Maps needs { std.sys.Fs } fails { Bad, std.sys.IoError } {
+    let m = Maps {
+        all: Vec.new_linear<std.ReadMap>(), ids: Vec.new<u8>(), at: Vec.new<(u64, u64)>(),
+        data: std.bytes.Bytes.with_capacity(0u64), shallow: Vec.new<u8>(),
+    }
+    errdefer Maps.close(move m)
+    let loose: Vec<([u8; 20], str)> = Vec.new<([u8; 20], str)>()
+    for dir in object_dirs(repo.common) {
+        let names: Vec<str> = Vec.new<str>()
+        for e in std.sys.Fs.list("$dir/pack") ?? Vec.new<std.sys.DirEntry>() {
+            if e.name.ends_with(".pack") { names.push(e.name[0u64..e.name.len() - 5u64].clone()) }
+        }
+        names.sort()
+        for n in names {
+            if !(std.sys.Fs.exists("$dir/pack/$n.idx") ?? false) { continue }
+            m.all.push_linear(std.sys.Fs.mmap_ro_os(std.path.OsPath.from_str("$dir/pack/$n.idx"))?)
+            m.all.push_linear(std.sys.Fs.mmap_ro_os(std.path.OsPath.from_str("$dir/pack/$n.pack"))?)
+        }
+        for e in std.sys.Fs.list(dir) ?? Vec.new<std.sys.DirEntry>() {
+            if e.name.len() != 2u64 { continue }
+            for f in std.sys.Fs.list("$dir/${e.name}") ?? Vec.new<std.sys.DirEntry>() {
+                if f.name.len() != 38u64 { continue }
+                let id: [u8; 20] = from_hex("${e.name}${f.name}") ?? { continue }
+                loose.push((id, "$dir/${e.name}/${f.name}"))
+            }
+        }
+    }
+    loose.sort_by({ (a: ([u8; 20], str), b: ([u8; 20], str)) -> std.Ordering => std.bytes.cmp(a.0, b.0) })
+    for x in loose {
+        let from: u64 = m.data.len()
+        std.sys.Fs.read_into(x.1, mut m.data)?
+        m.ids.push_bytes(x.0)
+        m.at.push((from, m.data.len()))
+    }
+    if text_of("${repo.common}/shallow") is .Some(t) {
+        for line in std.text.split_views(t, "\n") { m.shallow.push_bytes(from_hex(line)?) }
+    }
+    m
+}
+
+pub fn Store.over(m: Maps) -> Store fails { Bad } {
     let packs: Vec<Pack> = Vec.new<Pack>()
     let total: u64 = 0u64
-    for i in 0u64..maps.all.len() / 2u64 {
-        let p = Pack.over(maps.all[i * 2u64].view_of(), maps.all[i * 2u64 + 1u64].view_of(), total)?
+    for i in 0u64..m.all.len() / 2u64 {
+        let p = Pack.over(m.all[i * 2u64].view_of(), m.all[i * 2u64 + 1u64].view_of(), total)?
         total += p.count
         packs.push(move p)
     }
+    let first: u64 = total
+    total += m.at.len()
     if total >= NONE.to_u64() { fail Bad.TooBig }
-    Store { packs: move packs, count: total }
+    Store {
+        packs: move packs, count: total, loose_first: first, shallow: m.shallow.view_of(),
+        loose: Loose { ids: m.ids.view_of(), at: m.at.view_of(), data: m.data.view_of() },
+    }
+}
+
+pub struct Refs { pub names: Vec<str>, pub ids: Vec<[u8; 20]> }
+
+priv fn Refs.walk(mut r: Refs, dir: str, name: str, deep: u64) needs { std.sys.Fs } {
+    if deep > 16u64 { return }
+    for e in std.sys.Fs.list("$dir/$name") ?? Vec.new<std.sys.DirEntry>() {
+        let full: str = "$name/${e.name}"
+        if e.kind is .Dir { r.walk(dir, full, deep + 1u64) }
+        else if text_of("$dir/$full") is .Some(t) {
+            if (try from_hex(t)) is .Ok(id) {
+                r.names.push(move full)
+                r.ids.push(id)
+            }
+        }
+    }
+}
+
+pub fn Refs.read(repo: Repo) -> Refs needs { std.sys.Fs } {
+    let r = Refs { names: Vec.new<str>(), ids: Vec.new<[u8; 20]>() }
+    for part in ["heads", "tags", "remotes"] { r.walk(repo.common, "refs/$part", 0u64) }
+    if text_of("${repo.common}/packed-refs") is .Some(t) {
+        for line in std.text.split_views(t, "\n") {
+            if line.len() < 42u64 || line.starts_with("#") || line.starts_with("^") { continue }
+            let name: view str = line[41u64..line.len()]
+            if !name.starts_with("refs/heads/") && !name.starts_with("refs/tags/") && !name.starts_with("refs/remotes/") { continue }
+            if (try from_hex(line)) is .Ok(id) {
+                r.names.push(name.to_owned())
+                r.ids.push(id)
+            }
+        }
+    }
+    r
+}
+
+pub fn peel(mut r: Reader, s: Store, n: u32) -> u32 fails { Bad } {
+    let at: u32 = n
+    let buf: Vec<u8> = Vec.new<u8>()
+    for _i in 0u64..16u64 {
+        if at == NONE { return NONE }
+        let kind: u8 = r.read(s, at, mut buf)?
+        if kind == COMMIT { return at }
+        if kind != TAG || !starts(buf.view_of(), 0u64, b"object ") { return NONE }
+        at = s.find(from_hex(buf.view_of()[7u64..buf.len()])?)
+    }
+    NONE
+}
+
+pub fn resolve(repo: Repo, refs: Refs, s: Store, rev: str) -> u32 needs { std.sys.Fs } fails { Bad } {
+    let r = Reader.new(4_000_000u64)
+    let want: str = rev.clone()
+    if rev == "HEAD" || rev == "@" {
+        let .Some(t) = text_of("${repo.git}/HEAD") else { fail Bad.Repo }
+        if !t.starts_with("ref: ") { return peel(mut r, s, s.find(from_hex(t)?))? }
+        want = t[5u64..t.len()].clone()
+    }
+    for shape in ["", "refs/", "refs/tags/", "refs/heads/", "refs/remotes/"] {
+        let name: str = "$shape$want"
+        for i in 0u64..refs.names.len() {
+            if refs.names[i] == name { return peel(mut r, s, s.find(refs.ids[i]))? }
+        }
+    }
+    let d: [u8] = want
+    if d.len >= 4u64 && d.len <= 40u64 {
+        let found: u32 = NONE
+        let low: [u8; 20] = [0u8; 20]
+        for i in 0u64..d.len {
+            let v: u8 = hex_digit(d[i])
+            if v > 15u8 { fail Bad.Revision }
+            low[i >> 1u64] |= if (i & 1u64) == 0u64 { v << 4u8 } else { v }
+        }
+        for n in s.starting(low, d.len) {
+            let c: u32 = peel(mut r, s, n)?
+            if c == NONE || c == found { continue }
+            if found != NONE { fail Bad.Revision }
+            found = c
+        }
+        if found != NONE { return found }
+    }
+    fail Bad.Revision
+}
+
+priv fn Store.starting(s: Store, low: [u8; 20], digits: u64) -> Vec<u32> {
+    let out: Vec<u32> = Vec.new<u32>()
+    for p in s.packs {
+        let i: u64 = p.lower(std.bytes.load_u64_be(low, 0u64))
+        while i < p.count && out.len() < 64u64 {
+            let same: bool = match_digits(p.oid(i), low, digits)
+            if !same && std.bytes.cmp(p.oid(i), low) is .Greater { break }
+            if same { out.push((p.first + i).to_u32()) }
+            i += 1u64
+        }
+    }
+    for i in 0u64..s.loose.at.len {
+        if match_digits(s.loose.ids[i * 20u64..i * 20u64 + 20u64], low, digits) { out.push((s.loose_first + i).to_u32()) }
+    }
+    out
+}
+
+priv fn match_digits(a: [u8], b: [u8], n: u64) -> bool {
+    for i in 0u64..n {
+        let shift: u8 = if (i & 1u64) == 0u64 { 4u8 } else { 0u8 }
+        if ((a[i >> 1u64] >> shift) & 15u8) != ((b[i >> 1u64] >> shift) & 15u8) { return false }
+    }
+    true
 }

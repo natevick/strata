@@ -1,88 +1,117 @@
 namespace strata
 
-priv fn run(args: Vec<str>) -> () needs { std.sys.Stdio, std.sys.Fs, std.tasks.Tasks } fails { Bad, std.sys.IoError } {
-    let maps = Maps.open(git_dir(args[1])?)?
+priv const HELP: str = r#"strata: when did this text enter or leave the codebase?
+
+  strata find TEXT [REV]   Commits that change how often TEXT occurs, newest first.
+                           The same commits as `git log -S TEXT`.
+      -C DIR               Use the repository at DIR
+      -i                   Ignore the case of ASCII letters
+      -n N                 Show at most N commits
+      --oldest             Oldest first
+      --in PATH            Only changes to files under PATH
+      --format FORMAT      human, json or hash
+      --index FILE         Keep the index in FILE instead of the repository
+      --rebuild            Build the index again first
+      -q                   Don't print the summary line
+  strata index             Build the index now
+  strata check             Rebuild every object and compare its hash with its name
+  strata mcp               Serve agents over MCP on standard input and output
+"#
+
+pub fn explain(e: Bad) -> str {
+    match e {
+        .Repo => "Not a git repository",
+        .Revision => "No such branch, tag or commit, or the short id fits more than one",
+        .Usage => "Nothing to do. Try `strata help`",
+        .Missing => "An object is missing. Partial clones aren't supported",
+        .TooBig => "An object or the repository is too big",
+        .Index => "The index is damaged. Try --rebuild",
+        .Pack | .Delta | .Object => "The repository is damaged or in a format strata can't read",
+    }
+}
+
+priv fn commas(n: u64) -> str {
+    let s: str = "$n"
+    let out: str = ""
+    for i in 0u64..s.len() {
+        if i > 0u64 && (s.len() - i) % 3u64 == 0u64 { out.push(",") }
+        out.push(s[i..i + 1u64])
+    }
+    out
+}
+
+priv fn run(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.tasks.Tasks } fails { Bad, std.sys.IoError } {
+    if args.len() == 0u64 || args[0u64] == "help" || args[0u64] == "--help" || args[0u64] == "-h" {
+        std.sys.Stdio.write_out(HELP)?
+        return 0u8
+    }
+    let q = Query { form: if std.sys.Stdio.is_tty(1i32) { .Color } else { .Human } }
+    let words: Vec<str> = Vec.new<str>()
+    let i: u64 = 1u64
+    let plain: bool = false
+    while i < args.len() {
+        let a: str = args[i].clone()
+        i += 1u64
+        if plain || !a.starts_with("-") || a.len() == 1u64 { words.push(move a); continue }
+        if a == "--" { plain = true; continue }
+        if a == "-i" { q.fold = true; continue }
+        if a == "-q" { q.quiet = true; continue }
+        if a == "--oldest" { q.oldest_first = true; continue }
+        if a == "--rebuild" { q.rebuild = true; continue }
+        if i >= args.len() { fail Bad.Usage }
+        let v: str = args[i].clone()
+        i += 1u64
+        if a == "-C" { q.dir = move v }
+        else if a == "-n" { q.limit = std.num.parse_u64(v) ?? { fail Bad.Usage } }
+        else if a == "--in" { q.within = move v }
+        else if a == "--index" { q.index = move v }
+        else if a == "--format" {
+            if v == "json" { q.form = .Json } else if v == "hash" { q.form = .Hash } else if v == "human" { q.form = .Human } else { fail Bad.Usage }
+        } else { fail Bad.Usage }
+    }
+    if args[0u64] == "find" {
+        if words.len() == 0u64 || words.len() > 2u64 { fail Bad.Usage }
+        q.text = words[0u64].clone()
+        if words.len() == 2u64 { q.rev = words[1u64].clone() }
+        let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(65536u64)
+        let sum: Summary = answer(q, mut out)?
+        std.sys.Stdio.write_out(out)?
+        if !q.quiet {
+            let built: str = if sum.built_ms > 0u64 { ", after ${commas(sum.built_ms)} ms of indexing" } else { "" }
+            std.sys.Stdio.eprintln("${commas(sum.hits)} of ${commas(sum.commits)} commits, ${commas(sum.checked)} read, ${sum.search_us / 1000u64}.${sum.search_us / 100u64 % 10u64} ms$built")
+        }
+        return 0u8
+    }
+    if words.len() > 0u64 { fail Bad.Usage }
+    if args[0u64] == "mcp" {
+        serve()?
+        return 0u8
+    }
+    let repo = Repo.find(q.dir)?
+    let maps = Maps.open(repo)?
     defer Maps.close(move maps)
     let s = Store.over(maps)?
-    if args[0] == "check" {
+    if args[0u64] == "check" {
         let c = check(s)
-        std.sys.Stdio.write_out("${c.objects} objects, ${c.bytes} bytes, ${c.wrong} wrong\n")?
-    } else if args[0] == "index" {
-        let t0: u64 = std.perf.now_ns()
-        let h = History.load(s, s.find(from_hex(args[2])?))?
-        let t1: u64 = std.perf.now_ns()
-        let parts = build(s, h)?
-        let t2: u64 = std.perf.now_ns()
-        let fd = std.sys.Fs.open(args[3], std.sys.OpenHow.Truncate)?
-        defer std.sys.Fs.close_quiet(move fd)
-        for p in parts { std.sys.Fs.write_all(fd, p.view_of())? }
-        std.sys.Stdio.eprintln("load ${(t1 - t0) / 1000000u64} ms, index ${(t2 - t1) / 1000000u64} ms")
-    } else if args[0] == "ask" {
-        let t0: u64 = std.perf.now_ns()
-        let map = std.sys.Fs.mmap_ro_os(std.path.OsPath.from_str(args[2]))?
-        defer std.ReadMap.close(move map) ?? ()
-        let ix = Index.over(map.view_of())?
-        let spots: Vec<Spot> = ix.spots(args[3])
-        let t1: u64 = std.perf.now_ns()
-        let w = Work.of(move spots, s, ix)
-        let hits: Vec<Hit> = w.run(s, args[3])?
-        hits.sort_by_key({ h => h.commit })
-        let t2: u64 = std.perf.now_ns()
-        let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(65536u64)
-        for h in hits { push_id(ix.oid(h.commit.to_u64()), mut out); out.push_byte('\n') }
-        std.sys.Stdio.write_out(out)?
-        std.sys.Stdio.eprintln("narrow ${(t1 - t0) / 1000u64} us, ${w.commit.len()} commits checked, ${hits.len()} hits, ${(t2 - t1) / 1000u64} us")
-    } else if args[0] == "names" {
-        let t0: u64 = std.perf.now_ns()
-        let h = History.load(s, s.find(from_hex(args[2])?))?
-        let t1: u64 = std.perf.now_ns()
-        let next = std.sync.Atomic.new(0u64)
-        let parts: Vec<Vec<(u64, std.bytes.Bytes)>> = std.tasks.par_map(crew(64u64), { _ => names(s, h, next) })
-        let t2: u64 = std.perf.now_ns()
-        std.sys.Stdio.eprintln("load ${(t1 - t0) / 1000000u64} ms, tree diffs ${(t2 - t1) / 1000000u64} ms")
-        let at: Vec<(u64, u64, u64)> = Vec.new<(u64, u64, u64)>()
-        for i in 0u64..parts.len() { for j in 0u64..parts[i].len() { at.push((parts[i][j].0, i, j)) } }
-        at.sort()
-        for x in at { std.sys.Stdio.write_out(parts[x.1][x.2].1)? }
+        std.sys.Stdio.write_out("${commas(c.objects)} objects, ${commas(c.bytes)} bytes, ${commas(c.wrong)} wrong\n")?
+        return if c.wrong == 0u64 { 0u8 } else { 1u8 }
     }
-}
-
-pub fn push_id(id: [u8], mut out: std.bytes.Bytes) {
-    for i in 0u64..20u64 {
-        out.push_byte(b"0123456789abcdef"[(id[i] >> 4u8).to_u64()])
-        out.push_byte(b"0123456789abcdef"[(id[i] & 15u8).to_u64()])
+    if args[0u64] == "index" {
+        let refs = Refs.read(repo)
+        let t: u64 = std.perf.now_ns()
+        build_index(q, repo, refs, s, resolve(repo, refs, s, q.rev)?)?
+        if !q.quiet { std.sys.Stdio.eprintln("strata: done in ${commas((std.perf.now_ns() - t) / 1_000_000u64)} ms") }
+        return 0u8
     }
-}
-
-priv fn names(s: Store, h: History, next: std.sync.Atomic<u64>) -> Vec<(u64, std.bytes.Bytes)> {
-    let r = Reader.new(64_000_000u64)
-    let c = Changes.new()
-    let all: Vec<(u64, std.bytes.Bytes)> = Vec.new<(u64, std.bytes.Bytes)>()
-    loop {
-        let from: u64 = next.fetch_add(64u64, std.sync.Ordering.Relaxed)
-        if from >= h.len() { break }
-        let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(65536u64)
-        for i in from..std.num.min<u64>(h.len(), from + 64u64) {
-            c.of(mut r, s, h, i) ?? ()
-            push_id(s.oid(h.object[i]), mut out)
-            out.push_byte('\n')
-            for k in 0u64..c.all.len() {
-                out.push_str(if c.all[k].old_mode == 0u32 { "A\t" } else if c.all[k].new_mode == 0u32 { "D\t" } else { "M\t" })
-                out.push_bytes(c.path(k))
-                out.push_byte('\n')
-            }
-        }
-        all.push((from, move out))
-    }
-    all
+    fail Bad.Usage
 }
 
 pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Env } {
     let args: Vec<str> = std.os.args()
     provide { std.tasks.PoolTasks } {
-        try { run(args)?; 0u8 } catch {
-            std.sys.IoError { path, .. } => { std.sys.Stdio.eprintln("strata: can't read $path"); 1u8 },
-            e => { std.sys.Stdio.eprintln("strata: $e"); 1u8 }
+        try { run(args)? } catch {
+            std.sys.IoError { path, .. } => { std.sys.Stdio.eprintln("strata: can't read or write $path"); 1u8 },
+            e => { std.sys.Stdio.eprintln("strata: ${explain(e)}"); if e == Bad.Usage { 2u8 } else { 1u8 } }
         }
     }
 }

@@ -1,4 +1,3 @@
-/// Rebuilds every object and compares its hash with its name.
 namespace strata
 
 @derive(Copy)

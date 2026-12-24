@@ -11,6 +11,7 @@ pub struct Query {
     pub within: str = ""
     pub limit: u64 = 0u64
     pub oldest_first: bool = false
+    pub lines: bool = false
     pub form: Form = .Human
     pub index: str = ""
     pub rebuild: bool = false
@@ -81,6 +82,7 @@ pub fn answer(q: Query, mut out: std.bytes.Bytes) -> Summary needs { std.sys.Fs,
 
 pub fn search(q: Query, s: Store, ix: Index, g: Graph, mut checked: u64) -> Vec<Hit> needs { std.tasks.Tasks } fails { Bad } {
     let needle = Needle.new(q.text, q.fold)
+    needle.lines = q.lines
     let spots: Vec<Spot> = Vec.new<Spot>()
     for x in ix.spots(needle) { if g.place(x.commit) != NONE { spots.push(x) } }
     for i in 0u64..g.fresh.len() {
@@ -130,7 +132,7 @@ pub fn day(t: u64) -> str {
     "$d"
 }
 
-priv fn look(q: Query, s: Store, ix: Index, g: Graph, mut out: std.bytes.Bytes) -> Summary needs { std.tasks.Tasks } fails { Bad } {
+pub fn look(q: Query, s: Store, ix: Index, g: Graph, mut out: std.bytes.Bytes) -> Summary needs { std.tasks.Tasks } fails { Bad } {
     let checked: u64 = 0u64
     let hits: Vec<Hit> = search(q, s, ix, g, mut checked)?
     let r = Reader.new(8_000_000u64)
@@ -168,7 +170,17 @@ priv fn look(q: Query, s: Store, ix: Index, g: Graph, mut out: std.bytes.Bytes) 
                     out.push_str(",\"renamed_from\":")
                     std.json.push_str(mut out, std.text.from_utf8_lossy(f.was.view_of()))
                 }
-                out.push_str(",\"before\":${f.before},\"after\":${f.after}}")
+                out.push_str(",\"before\":${f.before},\"after\":${f.after}")
+                if q.lines {
+                    out.push_str(",\"lines\":[")
+                    for j in 0u64..f.lines.len() {
+                        if j > 0u64 { out.push_byte(',') }
+                        let sign: str = if f.lines[j].added { "+" } else { "-" }
+                        std.json.push_str(mut out, "$sign${std.text.from_utf8_lossy(f.lines[j].text.view_of())}")
+                    }
+                    out.push_byte(']')
+                }
+                out.push_byte('}')
             }
             out.push_str("]}")
             continue
@@ -197,6 +209,11 @@ priv fn look(q: Query, s: Store, ix: Index, g: Graph, mut out: std.bytes.Bytes) 
                 out.push_str(")$off")
             }
             out.push_byte('\n')
+            for l in f.lines {
+                out.push_str(if l.added { "      $up+ " } else { "      $down- " })
+                out.push_bytes(l.text.view_of())
+                out.push_str("$off\n")
+            }
         }
     }
     if q.form == Form.Json { out.push_str("\n]\n") }

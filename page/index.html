@@ -1,0 +1,131 @@
+<!DOCTYPE html>
+<html lang="en"><head><meta charset="utf-8"><title>Strata: Sinatra's history</title>
+<meta name="claude:search" content="Search every commit of the Sinatra web framework for any piece of text and see when it entered or left the code. Results update as you type, with a timeline and the lines that changed. It runs a fast replacement for git log -S, git pickaxe, in the browser. Ochre and coal, like a cut through rock layers.">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Familjen+Grotesk:wght@400;500;700&family=IBM+Plex+Mono:wght@400;500&display=swap">
+<style>
+:root{color-scheme:light dark;--top:light-dark(#efb52f,#d99c17);--coal:#1c1917;--bg:light-dark(#ffffff,#171412);--ink:light-dark(#1c1917,#f1ece6);--soft:light-dark(#5d554e,#b3a99f);--line:light-dark(#ddd6cd,#3a332d);--in:light-dark(#0f6a72,#58c3cb);--out:light-dark(#b8371f,#ff8f73);--inbg:light-dark(#e2f1f1,#12302f);--outbg:light-dark(#fbe8e3,#3a1d16)}
+:root[data-theme=light]{color-scheme:light}:root[data-theme=dark]{color-scheme:dark}
+*{box-sizing:border-box;min-width:0}
+body{margin:0;background:var(--bg);color:var(--ink);font:16px/1.5 "Familjen Grotesk",system-ui,sans-serif;overflow-x:clip}
+.band{padding-inline:max(5vw,16px)}.in{max-width:1080px;margin:auto}
+header{background:var(--top);color:var(--coal);padding-block:28px 0}
+h1{font-size:clamp(32px,7vw,52px);line-height:1.05;margin:0 0 6px;font-weight:700;letter-spacing:-.02em}
+h2{font-size:clamp(26px,4.6vw,38px);line-height:1.1;margin:0 0 14px;letter-spacing:-.015em}
+header p{margin:0 0 18px;max-width:62ch}
+#q{width:100%;height:56px;border:2px solid var(--coal);border-radius:0;background:#fff;color:#1c1917;font:500 18px "IBM Plex Mono",monospace;padding:0 14px}
+#q:focus-visible,button:focus-visible,a:focus-visible,label:focus-within{outline:3px solid #0f6a72;outline-offset:2px}
+.row{display:flex;flex-wrap:wrap;gap:8px;margin-top:10px;align-items:center}
+button{font:500 15px "Familjen Grotesk",sans-serif;min-height:44px;padding:0 14px;border:2px solid currentColor;background:none;color:inherit;border-radius:0;cursor:pointer}
+button:disabled{opacity:.5;cursor:default}
+#ex button{font-family:"IBM Plex Mono",monospace;font-size:14px}
+label{display:inline-flex;gap:8px;align-items:center;min-height:44px;margin-right:10px;font-weight:500}
+input[type=checkbox]{width:22px;height:22px;accent-color:#1c1917}
+#say{font-weight:700;font-size:18px;margin:14px 0 4px;min-height:27px}
+#chart{display:block;width:100%;height:190px}
+.cut{display:block;width:100%;height:44px;margin-bottom:-1px}
+main{background:var(--bg);padding-block:8px 40px}
+ol{list-style:none;margin:0;padding:0}
+li{padding:16px 0;border-bottom:1px solid var(--line)}
+li h3{margin:0;font-size:18px;line-height:1.3;overflow-wrap:anywhere}
+.by{color:var(--soft);font-size:15px;margin:2px 0 8px}
+.f{font-size:14px;margin:8px 0 4px;overflow-wrap:anywhere}.f b{font-variant-numeric:tabular-nums}
+pre{margin:0;overflow-x:auto;font:13px/1.55 "IBM Plex Mono",monospace}
+pre span{display:block;padding:1px 8px;width:max-content;min-width:100%}
+.a{background:var(--inbg);color:var(--in)}.d{background:var(--outbg);color:var(--out)}
+#more{margin-top:18px}
+.race{background:var(--coal);color:#f6efe6;padding-block:clamp(36px,6vw,64px)}
+.race p{max-width:64ch;color:#d5cabd}
+.bar{margin:18px 0}.bar div{height:34px;background:#efb52f;min-width:2px}.bar.s div{background:#58c3cb}.bar p{margin:0 0 4px;color:#f6efe6;display:flex;justify-content:space-between;gap:12px}.bar b{font-variant-numeric:tabular-nums;white-space:nowrap}
+.how{padding-block:clamp(36px,6vw,64px)}
+.cols{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,290px),1fr));gap:12px 36px}
+.cols h3{margin:10px 0 4px;font-size:19px}.cols p{margin:0}
+a{color:inherit}
+code{font:.92em "IBM Plex Mono",monospace;overflow-wrap:anywhere}
+</style></head><body>
+<header class="band"><div class="in">
+<h1>When did that line appear?</h1>
+<p>Type any text. This searches all 4,700 commits of the Sinatra web framework, back to 2007, and finds each one that added or removed it.</p>
+<input id="q" type="text" value="set :sessions" aria-label="Text to look for" autocomplete="off" autocapitalize="off" autocorrect="off" spellcheck="false">
+<div class="row" id="ex"></div>
+<div class="row"><label><input type="checkbox" id="fold">Ignore case</label><label><input type="checkbox" id="old" checked>Oldest first</label></div>
+<p id="say" role="status">Loading 19 years of history</p>
+<svg id="chart" role="img" aria-label="Occurrences added and removed over time"></svg>
+</div></header>
+<svg class="cut" viewBox="0 0 1000 44" preserveAspectRatio="none" aria-hidden="true"><path fill="var(--top)" d="M0 0H1000V44H0Z"/><path fill="#c8752a" d="M0 12C160 2 280 22 470 13S800 2 1000 14V44H0Z"/><path fill="#7b3f25" d="M0 23C200 15 330 32 540 23S840 15 1000 25V44H0Z"/><path fill="var(--bg)" d="M0 35C180 28 380 42 600 34S880 30 1000 37V44H0Z"/></svg>
+<main class="band"><div class="in"><ol id="list"></ol><button id="more" hidden>Show more commits</button></div></main>
+<section class="race band"><div class="in">
+<h2>One question about the Linux kernel</h2>
+<p>When did <code>kmem_cache_create_usercopy</code> come and go, across 1,531,069 commits? All three gave the same __KHITS__ commits.</p>
+<div id="bars"></div>
+<p>The index behind the last bar took __KBUILD__ seconds to build, once, and is __KSIZE__ MB beside a 6.3 GB repository. Measured on a 16-core Ryzen 9 5900XT with files already in memory. The first bar is a single run. Texts found in more places take longer: <code>spin_lock_irqsave(&amp;</code>, with __BHITS__ commits, took __BTIME__ s.</p>
+</div></section>
+<section class="how band"><div class="in">
+<h2>How it gets there</h2>
+<div class="cols">
+<div><h3>Git starts over every time</h3><p><code>git log -S</code> unpacks both versions of every changed file in history and counts your text in each, on one processor core. The next question does it all again.</p></div>
+<div><h3>Only changed lines matter</h3><p>If a commit changes how often a text occurs, the text must be in a line that commit changed. So the index keeps just those lines, as sets of three-letter pieces.</p></div>
+<div><h3>The files still decide</h3><p>The index only narrows the search. Each possible commit is then checked against its real files, with git's own rename rules, so the answer doesn't depend on the index being precise.</p></div>
+</div>
+<div class="row" style="margin-top:28px"><button id="build">Rebuild the index on this device</button><span id="built" role="status"></span></div>
+<p style="color:var(--soft);max-width:70ch">Written in <a href="https://blood-lang.org/">Blood</a> with no other libraries, and running here as WebAssembly on one core. Sinatra is MIT licensed; its history comes from <a href="https://github.com/sinatra/sinatra">its public repository</a> as of 18 November 2026.</p>
+</div></section>
+<script id="engine" type="text/plain">
+let e,R={};
+const put=b=>{const p=e.blood_alloc(b.length||1,16)>>>0;if(!p)throw Error('This device ran out of memory');new Uint8Array(e.memory.buffer).set(b,p);return[p,b.length]};
+const free=x=>e.blood_free(x[0],x[1]||1);
+onmessage=async({data:m})=>{try{
+ if(m.wasm){e=(await WebAssembly.instantiate(m.wasm,{})).instance.exports;e.__wasm_call_ctors?.();
+  R={i:put(m.idx),p:put(m.pack),x:put(m.index),t:put(m.tip),o:[e.blood_alloc(24e6,16)>>>0,24e6]};postMessage({ready:1});return}
+ const t=performance.now();
+ if(m.build){const z=put(new Uint8Array(1)),n=e.strata_call(0,...R.i,...R.p,...R.t,...z,...R.o)>>>0;free(z);if(!n)throw Error('Indexing failed');
+  const b=new Uint8Array(e.memory.buffer,R.o[0],n).slice();free(R.x);R.x=put(b);postMessage({built:performance.now()-t,bytes:n});return}
+ const s=put(new TextEncoder().encode(m.text)),n=e.strata_call(m.fold?2:1,...R.i,...R.p,...R.x,...s,...R.o)>>>0;free(s);
+ if(!n)throw Error('Too many matches to show. Try a longer text');
+ const b=new Uint8Array(e.memory.buffer,R.o[0],n+4),hits=JSON.parse(new TextDecoder().decode(b.slice(0,n))),read=new DataView(b.slice(n).buffer).getUint32(0,true);
+ postMessage({id:m.id,hits,read,ms:performance.now()-t});
+}catch(x){postMessage({id:m.id,error:x.message,dead:x instanceof WebAssembly.RuntimeError})}};
+</script>
+<script>{
+const $=i=>document.getElementById(i),TIP='__TIP__',esc=s=>s.replace(/[&<>"']/g,c=>'&#'+c.charCodeAt(0)+';');
+const EX=['set :sessions','helpers do','Tilt','class Sinatra','Frank Sinatra','frozen_string_literal','EventMachine'];
+const RACE=__RACE__;
+$('ex').innerHTML=EX.map(x=>`<button>${esc(x)}</button>`).join('');
+const top=Math.max(...RACE.map(r=>r[1]));
+$('bars').innerHTML=RACE.map(([n,s,c])=>`<div class="bar ${c}"><p><span>${n}</span><b>${s<1?s*1000+' ms':s<60?s+' s':Math.floor(s/60)+' min '+Math.round(s%60)+' s'}</b></p><div style="width:${s/top*100}%"></div></div>`).join('');
+let hits=[],shown=20,id=0,busy=false,again=false,ok=false,w;
+const day=s=>new Date(s+'T12:00').toLocaleDateString(undefined,{year:'numeric',month:'short',day:'numeric'});
+const delta=h=>h.files.reduce((a,f)=>(f.after>f.before?a[0]+=f.after-f.before:a[1]+=f.before-f.after,a),[0,0]);
+const draw=()=>{const v=$('chart'),W=v.clientWidth,H=190,y0=2007,y1=2027,mid=100,b=new Map;
+ for(const h of hits){const k=+h.date.slice(0,4)*4+Math.floor((+h.date.slice(5,7)-1)/3),d=delta(h),x=b.get(k)||[0,0];x[0]+=d[0];x[1]+=d[1];b.set(k,x)}
+ const m=Math.max(1,...[...b.values()].flat()),q=W/((y1-y0)*4),S=n=>n?Math.max(3,Math.sqrt(n/m)*74):0;let s='';
+ for(const[k,[a,d]]of b){const x=(k-y0*4)*q,g=Math.max(2,q-1);if(a)s+=`<rect x="${x}" y="${mid-S(a)}" width="${g}" height="${S(a)}" fill="#0b565d"/>`;if(d)s+=`<rect x="${x}" y="${mid+2}" width="${g}" height="${S(d)}" fill="#a32a14"/>`}
+ s+=`<rect y="${mid}" width="${W}" height="2" fill="#1c1917"/>`;
+ for(let y=y0+1;y<y1-1;y+=W<520?5:3)s+=`<text x="${(y-y0)*4*q}" y="${H-3}" font-size="13" fill="#1c1917">${y}</text>`;
+ if(hits.length)s+=`<text x="${W}" y="14" text-anchor="end" font-size="13" font-weight="700" fill="#0b565d">added</text><text x="${W}" y="${H-18}" text-anchor="end" font-size="13" font-weight="700" fill="#8f2410">removed</text>`;
+ v.innerHTML=s};
+const list=()=>{const a=$('old').checked?[...hits].reverse():hits;
+ $('list').innerHTML=a.slice(0,shown).map(h=>`<li><h3>${esc(h.subject)}</h3><div class="by">${day(h.date)}, ${esc(h.author)}, <a href="https://github.com/sinatra/sinatra/commit/${h.commit}">${h.commit.slice(0,8)}</a></div>${h.files.slice(0,6).map(f=>`<div class="f"><b>${f.before} → ${f.after}</b> in ${esc(f.path)}${f.renamed_from?', was '+esc(f.renamed_from):''}</div>${f.lines.length?`<pre>${f.lines.map(l=>`<span class="${l[0]==='+'?'a':'d'}">${esc(l)}</span>`).join('')}</pre>`:''}`).join('')}${h.files.length>6?`<div class="f">and ${h.files.length-6} more files</div>`:''}</li>`).join('');
+ $('more').hidden=hits.length<=shown};
+const ask=()=>{const t=$('q').value;if(!ok)return;if(new TextEncoder().encode(t).length<3){$('say').textContent='Type at least three letters';hits=[];draw();list();return}
+ if(busy){again=true;return}busy=true;w.postMessage({id:++id,text:t,fold:$('fold').checked})};
+const got=({data:m})=>{
+ if(m.ready){ok=true;ask();return}
+ if(m.built){busy=false;$('build').disabled=false;$('built').textContent=`Done in ${(m.built/1000).toFixed(1)} s, on one core. ${(m.bytes/1e6).toFixed(1)} MB, now in use.`;ask();return}
+ busy=false;$('build').disabled=false;
+ if(m.error){$('say').textContent=m.dead?'The engine stopped. Reload the page':m.error;ok=ok&&!m.dead;hits=[]}
+ else{hits=m.hits;$('say').textContent=hits.length?`${hits.length.toLocaleString()} ${hits.length===1?'commit':'commits'} in ${Math.max(1,Math.round(m.ms))} ms on this device`:`Never in Sinatra. Checked in ${Math.max(1,Math.round(m.ms))} ms`}
+ shown=20;draw();list();if(again){again=false;ask()}};
+const start=async s=>{if(s?.q!=null){$('q').value=s.q;$('fold').checked=!!s.f;$('old').checked=!!s.o}
+ try{let have=0;const load=async n=>{const r=await fetch(n);if(!r.ok)throw Error('Could not load '+n);const g=r.body.getReader(),c=[];let k=0;for(;;){const{done,value}=await g.read();if(done)break;c.push(value);k+=value.length;have+=value.length;$('say').textContent=`Loading 19 years of history: ${(have/1e6).toFixed(1)} of __TOTAL__ MB`}const b=new Uint8Array(k);let p=0;for(const x of c){b.set(x,p);p+=x.length}return b};
+  const[wasm,idx,pack,index]=await Promise.all(['strata.wasm','sinatra-idx.bin','sinatra-pack.bin','sinatra-strata.bin'].map(load));
+  w=new Worker(URL.createObjectURL(new Blob([$('engine').textContent],{type:'text/javascript'})));w.onmessage=got;w.onerror=x=>{$('say').textContent='The engine could not start'};
+  w.postMessage({wasm,idx,pack,index,tip:Uint8Array.from(TIP.match(/../g),h=>parseInt(h,16))},[wasm.buffer,idx.buffer,pack.buffer,index.buffer])
+ }catch(x){$('say').textContent=x.message}};
+$('q').oninput=$('fold').onchange=ask;$('old').onchange=list;$('more').onclick=()=>{shown+=40;list()};
+$('ex').onclick=x=>{if(x.target.tagName==='BUTTON'){$('q').value=x.target.textContent;ask()}};
+$('build').onclick=()=>{if(!ok||busy)return;busy=true;$('build').disabled=true;$('built').textContent='Reading every change since 2007…';w.postMessage({build:1})};
+const ro=new ResizeObserver(draw);ro.observe($('chart'));
+const hot=window.claude?.hot;hot?.snapshot?.(()=>({q:$('q').value,f:$('fold').checked,o:$('old').checked}));
+hot?.ready?hot.ready(start):start(hot?.data);
+}</script></body></html>

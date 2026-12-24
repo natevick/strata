@@ -1,0 +1,43 @@
+{
+ "repo": "rails.git",
+ "index_s": 2.5,
+ "index_bytes": 79237352,
+ "rows": [
+  {
+   "needle": "has_secure_token",
+   "commits": 23,
+   "strata_s": 0.0348,
+   "git_all_cores_s": 1.93,
+   "same_as_all_cores": true,
+   "git_s": 7.04,
+   "identical": true
+  },
+  {
+   "needle": "ActiveRecord::Base",
+   "commits": 3830,
+   "strata_s": 0.3041,
+   "git_all_cores_s": 1.95,
+   "same_as_all_cores": true,
+   "git_s": 7.09,
+   "identical": true
+  },
+  {
+   "needle": "def initialize(",
+   "commits": 2075,
+   "strata_s": 0.1462,
+   "git_all_cores_s": 1.92,
+   "same_as_all_cores": true,
+   "git_s": 7.03,
+   "identical": true
+  },
+  {
+   "needle": "# frozen_string_literal: true",
+   "commits": 1075,
+   "strata_s": 0.1262,
+   "git_all_cores_s": 1.94,
+   "same_as_all_cores": true,
+   "git_s": 6.88,
+   "identical": true
+  }
+ ]
+}

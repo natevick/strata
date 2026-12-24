@@ -1,0 +1,50 @@
+namespace strata
+
+priv fn web_index(idx: [u8], pack: [u8], tip: [u8], mut out: [u8]) -> u64 needs { std.tasks.Tasks } fails { Bad } {
+    let none: [(u64, u64); 0] = []
+    let s = Store {
+        packs: Vec.new<Pack>(), count: 0u64, loose_first: 0u64, shallow: idx[0u64..0u64],
+        loose: Loose { ids: idx[0u64..0u64], at: none, data: idx[0u64..0u64] },
+    }
+    s.packs.push(Pack.over(idx, pack, 0u64)?)
+    s.count = s.packs[0u64].count
+    s.loose_first = s.count
+    let h = History.load(s, s.find(tip), Vec.new<u32>())?
+    let at: u64 = 0u64
+    for p in build(s, h)? {
+        if at + p.len() > out.len { fail Bad.TooBig }
+        let _ = std.slice.copy_from(mut out[at..at + p.len()], p.view_of())
+        at += p.len()
+    }
+    at
+}
+
+priv fn web_find(idx: [u8], pack: [u8], index: [u8], text: [u8], fold: bool, mut out: [u8]) -> u64 needs { std.tasks.Tasks } fails { Bad } {
+    let none: [(u64, u64); 0] = []
+    let s = Store {
+        packs: Vec.new<Pack>(), count: 0u64, loose_first: 0u64, shallow: idx[0u64..0u64],
+        loose: Loose { ids: idx[0u64..0u64], at: none, data: idx[0u64..0u64] },
+    }
+    s.packs.push(Pack.over(idx, pack, 0u64)?)
+    s.count = s.packs[0u64].count
+    s.loose_first = s.count
+    let ix = Index.over(index)?
+    let g = Graph { rank: Vec.new<u32>(), fresh: Vec.new<u32>(), reach: ix.reach }
+    let q = Query { text: std.text.from_utf8_lossy(text), fold: fold, form: .Json, lines: true }
+    let answer: std.bytes.Bytes = std.bytes.Bytes.with_capacity(65536u64)
+    let sum = look(q, s, ix, g, mut answer)?
+    if answer.len() + 8u64 > out.len { fail Bad.TooBig }
+    let _ = std.slice.copy_from(mut out[0u64..answer.len()], answer.view_of())
+    std.bytes.store_u32_le_slice(mut out, answer.len(), sum.checked.to_u32())
+    answer.len()
+}
+
+@export("strata_call")
+pub fn strata_call(what: u32, idx: [u8], pack: [u8], given: [u8], text: [u8], mut out: [u8]) -> u32 {
+    provide { std.tasks.PoolTasks } {
+        let n: u64 = if what == 0u32 { web_index(idx, pack, given, mut out) ?? 0u64 } else {
+            web_find(idx, pack, given, text, what == 2u32, mut out) ?? 0u64
+        }
+        n.to_u32()
+    }
+}

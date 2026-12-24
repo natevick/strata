@@ -8,6 +8,7 @@ priv const HELP: str = r#"strata: when did this text enter or leave the codebase
       -i                   Ignore the case of ASCII letters
       -n N                 Show at most N commits
       --oldest             Oldest first
+      --lines              Show the lines that came or went
       --in PATH            Only changes to files under PATH
       --format FORMAT      human, json or hash
       --index FILE         Keep the index in FILE instead of the repository
@@ -56,6 +57,7 @@ priv fn run(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.tasks.T
         if a == "--" { plain = true; continue }
         if a == "-i" { q.fold = true; continue }
         if a == "-q" { q.quiet = true; continue }
+        if a == "--lines" { q.lines = true; continue }
         if a == "--oldest" { q.oldest_first = true; continue }
         if a == "--rebuild" { q.rebuild = true; continue }
         if i >= args.len() { fail Bad.Usage }

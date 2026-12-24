@@ -196,7 +196,7 @@ pub struct Head { pub kind: u8, pub size: u64, pub body: u64, pub base: u64 }
 
 pub fn Pack.head(p: Pack, at: u64) -> Head fails { Bad } {
     let d: [u8] = p.data
-    if at + 32u64 > d.len { fail Bad.Pack }
+    if at + 21u64 > d.len { fail Bad.Pack }
     let pos: u64 = at
     let c: u8 = d[pos]
     pos += 1u64

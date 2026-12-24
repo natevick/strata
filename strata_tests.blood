@@ -100,3 +100,15 @@ test "days" {
     assert day(0u64) == "1970-01-01"
     assert day(1_419_724_800u64) == "2014-12-28"
 }
+
+test "the smallest object can be the last one in a pack" {
+    let data: Vec<u8> = Vec.new<u8>()
+    for _i in 0u64..12u64 { data.push(0u8) }
+    data.push(0x20u8)
+    for _i in 0u64..28u64 { data.push(0u8) }
+    let p = Pack { data: data.view_of(), idx: data.view_of(), count: 1u64, first: 0u64 }
+    let h = p.head(12u64) ?? Head { kind: 0u8, size: 9u64, body: 0u64, base: 0u64 }
+    assert h.kind == TREE
+    assert h.size == 0u64
+    assert h.body == 13u64
+}

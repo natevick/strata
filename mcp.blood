@@ -1,6 +1,6 @@
 namespace strata
 
-priv const TOOL: str = r#"{"tools":[{"name":"text_history","description":"Find every commit that added or removed a piece of text in a git repository, newest first: when a function, setting, error message or line of code appeared, moved or vanished, and who did it. Gives the same commits as `git log -S`, usually in milliseconds. Each file shows how often the text occurred before and after. The first call on a repository builds an index.","inputSchema":{"type":"object","properties":{"text":{"type":"string","description":"Exact text to look for. Not a regular expression."},"repo":{"type":"string","description":"Path to the repository. Default: the server's own folder."},"rev":{"type":"string","description":"Branch, tag or commit to look back from. Default: HEAD."},"path":{"type":"string","description":"Only show changes to files under this path."},"ignore_case":{"type":"boolean"},"oldest_first":{"type":"boolean","description":"Start from the first commit, to see where the text came from."},"limit":{"type":"integer","description":"Most commits to return. Default: 50."}},"required":["text"]},"annotations":{"readOnlyHint":true}}]}"#
+priv const TOOL: str = r#"{"tools":[{"name":"text_history","description":"Find every commit that added or removed a piece of text in a git repository, newest first: when a function, setting, error message or line of code appeared, moved or vanished, and who did it. Gives the same commits as `git log -S`, usually in milliseconds. Each file shows how often the text occurred before and after. The first call on a repository builds an index.","inputSchema":{"type":"object","properties":{"text":{"type":"string","description":"Exact text to look for. Not a regular expression."},"repo":{"type":"string","description":"Path to the repository. Default: the server's own folder."},"rev":{"type":"string","description":"Branch, tag or commit to look back from. Default: HEAD."},"path":{"type":"string","description":"Only show changes to files under this path."},"ignore_case":{"type":"boolean"},"oldest_first":{"type":"boolean","description":"Start from the first commit, to see where the text came from."},"lines":{"type":"boolean","description":"Include the matching lines that were added (+) or removed (-)."},"limit":{"type":"integer","description":"Most commits to return. Default: 50."}},"required":["text"],"additionalProperties":false},"annotations":{"readOnlyHint":true}}]}"#
 
 priv fn field(v: std.json.Value, name: str) -> str {
     match v.get(name) ?? std.json.Value.Null { .Str { value } => value.clone(), _ => "" }
@@ -14,6 +14,22 @@ priv fn reply(id: str, body: str) -> () needs { std.sys.Stdio } fails { std.sys.
     std.sys.Stdio.write_out("{\"jsonrpc\":\"2.0\",\"id\":$id,\"result\":$body}\n")?
 }
 
+priv const NAMES: [str; 8] = ["text", "repo", "rev", "path", "ignore_case", "oldest_first", "lines", "limit"]
+
+priv fn stranger(args: std.json.Value) -> str {
+    match args {
+        .Object { keys, .. } => {
+            for i in 0u64..keys.len() {
+                let known: bool = false
+                for n in NAMES { if keys[i] == n { known = true } }
+                if !known { return keys[i].clone() }
+            }
+            ""
+        },
+        _ => "",
+    }
+}
+
 priv fn call(args: std.json.Value) -> str needs { std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } {
     let limit: u64 = std.num.parse_u64((args.get("limit") ?? std.json.Value.Null).encode()) ?? 50u64
     let dir: str = field(args, "repo")
@@ -21,14 +37,16 @@ priv fn call(args: std.json.Value) -> str needs { std.sys.Fs, std.sys.Stdio, std
     let q = Query {
         dir: if dir.len() == 0u64 { "." } else { move dir }, rev: if rev.len() == 0u64 { "HEAD" } else { move rev },
         text: field(args, "text"), fold: flag(args, "ignore_case"), within: field(args, "path"), limit: limit,
-        oldest_first: flag(args, "oldest_first"), form: .Json, quiet: true,
+        oldest_first: flag(args, "oldest_first"), lines: flag(args, "lines"), form: .Json, quiet: true,
     }
     let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(4096u64)
-    let bad: bool = false
-    try { let _ = answer(q, mut out)? } catch {
+    let odd: str = stranger(args)
+    let bad: bool = odd.len() > 0u64
+    if bad { out.push_str("Unknown argument: $odd. Use text, repo, rev, path, ignore_case, oldest_first, lines or limit") }
+    else { try { let _ = answer(q, mut out)? } catch {
         std.sys.IoError { path, .. } => { bad = true; out.clear(); out.push_str("Can't read or write $path") },
         e => { bad = true; out.clear(); out.push_str(explain(e)) }
-    }
+    } }
     let text: std.bytes.Bytes = std.bytes.Bytes.with_capacity(out.len() + 64u64)
     text.push_str("{\"content\":[{\"type\":\"text\",\"text\":")
     std.json.push_str(mut text, std.text.from_utf8_lossy(out.view_of()))

@@ -1,0 +1,29 @@
+{
+ "repo": "linux.git",
+ "index_s": 47.25,
+ "index_bytes": 672629160,
+ "rows": [
+  {
+   "needle": "kmem_cache_create_usercopy",
+   "commits": 54,
+   "strata_s": 0.0248,
+   "git_all_cores_s": 70.33,
+   "same_as_all_cores": true,
+   "git_s": 456.01
+  },
+  {
+   "needle": "io_uring_register",
+   "commits": 54,
+   "strata_s": 0.2567,
+   "git_all_cores_s": 67.81,
+   "same_as_all_cores": true
+  },
+  {
+   "needle": "spin_lock_irqsave(&",
+   "commits": 14084,
+   "strata_s": 1.3341,
+   "git_all_cores_s": 67.95,
+   "same_as_all_cores": true
+  }
+ ]
+}

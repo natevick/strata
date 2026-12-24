@@ -2,3 +2,6 @@
 /strata
 /bench-out/
 *.o
+strata.wasm
+dist/
+__pycache__/

@@ -198,12 +198,12 @@ pub fn count(d: [u8], needle: [u8]) -> u32 {
     n
 }
 
-pub struct Needle { pub text: Vec<u8>, pub fold: bool }
+pub struct Needle { pub text: Vec<u8>, pub fold: bool, pub lines: bool }
 
 pub fn Needle.new(text: [u8], fold: bool) -> Needle {
     let t: Vec<u8> = text.to_vec()
     if fold { lower(mut t) }
-    Needle { text: move t, fold: fold }
+    Needle { text: move t, fold: fold, lines: false }
 }
 
 priv fn lower(mut v: Vec<u8>) {
@@ -215,7 +215,48 @@ pub fn Needle.count(n: Needle, mut d: Vec<u8>) -> u32 {
     count(d.view_of(), n.text.view_of())
 }
 
-pub struct Touched { pub path: Vec<u8>, pub was: Vec<u8>, pub before: u32, pub after: u32 }
+pub struct Line { pub added: bool, pub text: Vec<u8> }
+
+priv const MOST_LINES: u64 = 12u64
+priv const MOST_WIDTH: u64 = 400u64
+
+priv fn Needle.matching(n: Needle, d: [u8]) -> Vec<Vec<u8>> {
+    let out: Vec<Vec<u8>> = Vec.new<Vec<u8>>()
+    let copy: Vec<u8> = d.to_vec()
+    if n.fold { lower(mut copy) }
+    let at: u64 = 0u64
+    while at < d.len {
+        let i: u64 = copy.view_of().find(at, d.len, n.text.view_of())
+        if i >= d.len { break }
+        let from: u64 = i
+        while from > 0u64 && d[from - 1u64] != '\n' { from -= 1u64 }
+        let to: u64 = d.find_byte(i, d.len, '\n')
+        out.push(d[from..to].to_vec())
+        at = to + 1u64
+    }
+    out
+}
+
+priv fn Needle.moved(n: Needle, old: [u8], new: [u8]) -> Vec<Line> {
+    let gone: Vec<Vec<u8>> = n.matching(old)
+    let came: Vec<Vec<u8>> = n.matching(new)
+    let seen: std.Map<Vec<u8>, i64> = std.Map.new<Vec<u8>, i64>()
+    for x in gone { let _ = seen.insert(x.clone(), (seen.get_cloned(x) ?? 0i64) + 1i64) }
+    for x in came { let _ = seen.insert(x.clone(), (seen.get_cloned(x) ?? 0i64) - 1i64) }
+    let out: Vec<Line> = Vec.new<Line>()
+    for side in 0u64..2u64 {
+        let sign: i64 = if side == 0u64 { 1i64 } else { -1i64 }
+        for x in if side == 0u64 { gone.clone() } else { came.clone() } {
+            let left: i64 = seen.get_cloned(x) ?? 0i64
+            if left * sign <= 0i64 || out.len() >= MOST_LINES { continue }
+            let _ = seen.insert(x.clone(), left - sign)
+            out.push(Line { added: side == 1u64, text: x.view_of()[0u64..std.num.min<u64>(x.len(), MOST_WIDTH)].to_vec() })
+        }
+    }
+    out
+}
+
+pub struct Touched { pub path: Vec<u8>, pub was: Vec<u8>, pub before: u32, pub after: u32, pub lines: Vec<Line> }
 
 pub struct Hit { pub commit: u32, pub object: u32, pub files: Vec<Touched> }
 
@@ -262,6 +303,13 @@ priv fn Desk.maybe(mut k: Desk, s: Store, ix: Index, parts: [Spot], needle: Need
     false
 }
 
+priv fn Desk.lines(mut k: Desk, s: Store, from: Change, to: Change, needle: Needle) -> Vec<Line> fails { Bad } {
+    if !needle.lines { return Vec.new<Line>() }
+    content(mut k.r, s, from.old, from.old_mode, mut k.a)?
+    content(mut k.r, s, to.new, to.new_mode, mut k.b)?
+    needle.moved(k.a.view_of(), k.b.view_of())
+}
+
 priv fn Desk.check(mut k: Desk, s: Store, object: u32, parts: [Spot], needle: Needle) -> Option<Hit> fails { Bad } {
     let o = origin(mut k.r, s, object, mut k.a)?
     if o.parents.len() > 1u64 { return .None }
@@ -295,9 +343,9 @@ priv fn Desk.check(mut k: Desk, s: Store, object: u32, parts: [Spot], needle: Ne
         let x: Change = k.c.all[i]
         if m != NONE {
             if x.new_mode == 0u32 || was[m.to_u64()] == now[i] { continue }
-            h.files.push(Touched { path: k.c.path(i).to_vec(), was: k.c.path(m.to_u64()).to_vec(), before: was[m.to_u64()], after: now[i] })
+            h.files.push(Touched { path: k.c.path(i).to_vec(), was: k.c.path(m.to_u64()).to_vec(), before: was[m.to_u64()], after: now[i], lines: k.lines(s, k.c.all[m.to_u64()], x, needle)? })
         } else if was[i] != now[i] {
-            h.files.push(Touched { path: k.c.path(i).to_vec(), was: Vec.new<u8>(), before: was[i], after: now[i] })
+            h.files.push(Touched { path: k.c.path(i).to_vec(), was: Vec.new<u8>(), before: was[i], after: now[i], lines: k.lines(s, x, x, needle)? })
         }
     }
     if h.files.len() == 0u64 { .None } else { .Some(move h) }

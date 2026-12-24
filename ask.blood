@@ -210,7 +210,7 @@ priv fn lower(mut v: Vec<u8>) {
     for c in mut v { if c >= 'A' && c <= 'Z' { c += 32u8 } }
 }
 
-priv fn Needle.count(n: Needle, mut d: Vec<u8>) -> u32 {
+pub fn Needle.count(n: Needle, mut d: Vec<u8>) -> u32 {
     if n.fold { lower(mut d) }
     count(d.view_of(), n.text.view_of())
 }

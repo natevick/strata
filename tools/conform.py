@@ -5,7 +5,7 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 STRATA = os.path.join(HERE, "..", "strata")
 ENV = {**os.environ, "GIT_CONFIG_GLOBAL": "/dev/null", "GIT_CONFIG_NOSYSTEM": "1"}
 WHO = ["-c", "user.name=T", "-c", "user.email=t@example.com"]
-WORDS = ["alpha", "beta", "gamma", "aaaa", "aa", "}", "", "  end", "x = 1", "Needle", "needle", "\u00e9t\u00e9", "\ttab", "a\rb"]
+WORDS = ["alpha", "beta", "gamma", "aaaa", "aa", "}", "", "  end", "x = 1", "Needle", "needle", "\u00e9t\u00e9", "\ttab", "a\rb", "ZeBra"]
 
 
 def git(repo, *args, env=None):
@@ -91,6 +91,39 @@ class Awkward:
             os.unlink(p)
         os.symlink(self.rng.choice(["needle", "alpha", "a/f"]), p)
 
+    def put(self, folder, name, lines):
+        d = os.path.join(self.path, folder)
+        os.makedirs(d, exist_ok=True)
+        with open(os.path.join(d, name), "w") as f:
+            f.write("\n".join(lines))
+
+    def rival_renames(self):
+        tag = self.rng.randrange(10**6)
+        lines = ["marker"] + [f"needle {tag} line {i} alpha" for i in range(40)]
+        self.put(f"old{tag}", "f", lines)
+        self.commit()
+        shutil.rmtree(os.path.join(self.path, f"old{tag}"))
+        for folder, name, start in (("same", "f", 1), ("other", "g", 0)):
+            kept = self.rng.randrange(22, 40)
+            self.put(f"{folder}{tag}", name, lines[start:kept] + [f"new {i} text beta gamma, not there" for i in range(40 - kept)])
+        self.commit()
+
+    def crowd_of_renames(self):
+        tag = self.rng.randrange(10**6)
+        many = 7
+        shared = [f"shared {tag} line {i} beta gamma" for i in range(40)]
+        olds = []
+        for k in range(many):
+            olds.append([f"crowd{k}!"] + shared + [f"own {tag} {k} {i} alpha" for i in range(self.rng.randrange(5, 25))])
+            self.put(f"crowd{tag}", f"old{k}", olds[k])
+        self.commit()
+        shutil.rmtree(os.path.join(self.path, f"crowd{tag}"))
+        for k in range(many):
+            source = olds[self.rng.randrange(3)]
+            kept = self.rng.randrange(30, len(source))
+            self.put(f"moved{tag}", f"new{k}", source[:kept])
+        self.commit()
+
     def step(self):
         moves = [self.write_file] * 3 + [self.edit_file] * 3 + [self.move_file, self.delete_file, self.change_mode, self.link_file]
         for _ in range(self.rng.randrange(1, 5)):
@@ -126,17 +159,25 @@ class Awkward:
                 self.branch_and_merge(i)
             elif r < 0.18:
                 self.submodule()
+            elif r < 0.26:
+                self.rng.choice([self.rival_renames, self.crowd_of_renames])()
             else:
                 self.step()
             if i == steps // 2:
                 git(self.path, "repack", "-adq", "--depth=50")
+            if i == steps * 3 // 4:
+                make_index(self.path, self.path + ".stale")
         return self.path
+
+
+def make_index(repo, index):
+    subprocess.run([STRATA, "index", "-q", "-C", repo, "--index", index], check=True)
 
 
 def needles(repo, rng, many):
     listing = git(repo, "cat-file", "--batch-all-objects", "--batch-check=%(objectname) %(objecttype)")
     blobs = [l.split()[0].decode() for l in listing.split(b"\n") if l.endswith(b"blob")]
-    out = []
+    out = [(b"Subproject commit ", False), (b"project commit 1", False), (b"needle", True), (b"zebra", True), (b"marker", False)] + [(b"crowd%d!" % k, False) for k in range(7)]
     while len(out) < many:
         d = git(repo, "cat-file", "blob", rng.choice(blobs))
         if len(d) < 4:
@@ -157,10 +198,10 @@ def needles(repo, rng, many):
     return out
 
 
-def ask(repo, needle, fold, index):
+def ask(repo, needle, fold, index, rev):
     flag = ["-i"] if fold else []
-    want = git(repo, "log", *flag, b"-S" + needle, "--format=%H", "HEAD")
-    p = subprocess.run([STRATA, "find", "-q", "-C", repo, "--index", index, "--format", "hash", *flag, "--", needle], capture_output=True)
+    want = git(repo, "log", *flag, b"-S" + needle, "--format=%H", rev)
+    p = subprocess.run([STRATA, "find", "-q", "-C", repo, "--index", index, "--format", "hash", *flag, "--", needle, rev], capture_output=True)
     return want, p.stdout, p.stderr
 
 
@@ -180,9 +221,14 @@ def main():
         jobs = []
         for k, repo in enumerate(repos):
             index = os.path.join(tmp, f"i{k}")
-            subprocess.run([STRATA, "index", "-q", "-C", repo, "--index", index], check=True)
-            for needle, fold in needles(repo, random.Random(o.seed * 7919 + k), o.each):
-                jobs.append((repo, needle, fold, pool.submit(ask, repo, needle, fold, index)))
+            make_index(repo, index)
+            rng = random.Random(o.seed * 7919 + k)
+            branches = git(repo, "for-each-ref", "--format=%(refname)", "refs/heads", "refs/tags").decode().split()
+            for needle, fold in needles(repo, rng, o.each):
+                stale = repo + ".stale"
+                pick = stale if os.path.exists(stale) and rng.random() < 0.5 else index
+                rev = rng.choice(branches) if branches and rng.random() < 0.3 else "HEAD"
+                jobs.append((repo, needle, fold, pool.submit(ask, repo, needle, fold, pick, rev)))
         for repo, needle, fold, f in jobs:
             want, got, err = f.result()
             total += 1

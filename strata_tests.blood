@@ -1,0 +1,102 @@
+namespace strata
+
+priv fn lines_from(mut random: std.Tape, words: u64, most: u64) -> Vec<u8> {
+    let out: Vec<u8> = Vec.new<u8>()
+    let all: [str; 8] = ["alpha", "aa", "aaaa", "}", "", "beta gamma", "aXa", "alphabet"]
+    let n: u64 = random.pick(most)
+    for i in 0u64..n {
+        out.push_bytes(all[random.pick(words)])
+        if i + 1u64 < n || random.pick(2u64) == 0u64 { out.push('\n') }
+    }
+    out
+}
+
+test "a packed list comes back whole" (seed: u64, mut random: std.Tape) {
+    let docs: u64 = 1u64 + random.pick(600u64)
+    let odds: u64 = 1u64 + random.pick(60u64)
+    let list: Vec<u32> = Vec.new<u32>()
+    for d in 0u64..docs { if random.pick(odds) == 0u64 { list.push(d.to_u32()) } }
+    if list.len() > 0u64 {
+        let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(64u64)
+        out.push_byte(7u8)
+        push_list(mut out, list, docs)
+        for _i in 0u64..8u64 { out.push_byte(0u8) }
+        let back: Vec<u32> = Vec.new<u32>()
+        take_list(out.view_of(), 1u64, docs, mut back)
+        assert back == list
+    }
+}
+
+test "if a count changes, the changed lines hold every gram of the text" (seed: u64, mut random: std.Tape) {
+    let a: Vec<u8> = lines_from(mut random, 8u64, 30u64)
+    let b: Vec<u8> = if random.pick(3u64) == 0u64 { lines_from(mut random, 8u64, 30u64) } else {
+        let cut: u64 = random.pick(a.len() + 1u64)
+        let more: Vec<u8> = a.view_of()[0u64..cut].to_vec()
+        more.push_bytes(lines_from(mut random, 8u64, 4u64).view_of())
+        more.push_bytes(a.view_of()[std.num.min<u64>(a.len(), cut + random.pick(12u64))..a.len()])
+        more
+    }
+    let differ = Differ.new()
+    let bag = Bag.new()
+    differ.collect(a.view_of(), b.view_of(), mut bag)
+    for text in ["alpha", "aaa", "beta", "a gam", "aXa", "alphabet", "ta gamma"] {
+        if count(a.view_of(), text) != count(b.view_of(), text) {
+            for g in grams_of(text) { assert bag.all.contains(g) }
+        }
+    }
+}
+
+test "counting skips over what it matched" {
+    assert count("aaaa", "aa") == 2u32
+    assert count("aaa", "aa") == 1u32
+    assert count("", "a") == 0u32
+    assert count("a\nb\na\nb", "a\nb") == 2u32
+}
+
+test "case folding matches both ways" {
+    let n = Needle.new("HeLLo zZ", true)
+    let d: Vec<u8> = Vec.new<u8>()
+    d.push_bytes("say HELLO ZZ and hello zz")
+    assert n.count(mut d) == 2u32
+    assert grams_of("HELLO") == grams_of("hello")
+}
+
+test "short texts and line breaks can't use the index" {
+    assert grams_of("ab").len() == 0u64
+    assert grams_of("abc\ndef").len() == 0u64
+    assert grams_of("abc").len() == 1u64
+}
+
+test "a delta that reads past its base is refused" {
+    let out: Vec<u8> = Vec.new<u8>()
+    let good: [u8; 5] = [4u8, 3u8, 0x91u8, 1u8, 3u8]
+    patch("wxyz", good, mut out)?
+    assert out.view_of() == b"xyz"
+    let past: [u8; 5] = [4u8, 3u8, 0x91u8, 2u8, 3u8]
+    assert (try patch("wxyz", past, mut out)) is .Err(_)
+    let cut: [u8; 4] = [4u8, 3u8, 0x91u8, 1u8]
+    assert (try patch("wxyz", cut, mut out)) is .Err(_)
+    let base: [u8; 5] = [5u8, 3u8, 0x91u8, 1u8, 3u8]
+    assert (try patch("wxyz", base, mut out)) is .Err(_)
+}
+
+test "a damaged index is refused" {
+    let junk: Vec<u8> = Vec.filled<u8>(256u64, 9u8)
+    assert (try Index.over(junk.view_of())) is .Err(_)
+    assert (try Index.over(junk.view_of()[0u64..10u64])) is .Err(_)
+}
+
+test "equal dates keep the order they were found in" {
+    let date: Vec<u64> = [5u64, 3u64, 3u64, 1u64]
+    let first: Vec<u32> = [0u32, 2u32, 3u32, 4u32, 4u32]
+    let parents: Vec<u32> = [2u32, 1u32, 3u32, 3u32]
+    let seen: Vec<u8> = Vec.filled<u8>(4u64, 0u8)
+    let out: Vec<u32> = Vec.new<u32>()
+    order(0u32, date, first, parents, mut seen, mut out)
+    assert out == [0u32, 2u32, 1u32, 3u32]
+}
+
+test "days" {
+    assert day(0u64) == "1970-01-01"
+    assert day(1_419_724_800u64) == "2014-12-28"
+}

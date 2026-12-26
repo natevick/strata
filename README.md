@@ -49,7 +49,12 @@ For an agent, run `strata mcp` as a stdio server. It has one read-only tool, `te
 
 ## Build
 
-`./b blood build . --release -o strata`, with the container from `toolchain/`. The binary needs only glibc.
+```
+docker build -t blood-toy toolchain
+./b blood build . --release -o strata
+```
+
+`./b` runs a command in that container. The binary needs only glibc. `toolchain/install.sh` is Blood's own installer, under the licence beside it.
 
 ## How it is checked
 

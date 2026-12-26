@@ -54,7 +54,7 @@ docker build -t blood-toy toolchain
 ./b blood build . --release -o strata
 ```
 
-`./b` runs a command in that container. The binary needs only glibc. `toolchain/install.sh` is Blood's own installer, under the licence beside it.
+`./b` runs a command in that container. The binary needs only glibc. `toolchain/install.sh` is Blood's own installer, under the license beside it.
 
 ## How it is checked
 
@@ -75,3 +75,7 @@ The comparison was itself tested by breaking strata on purpose. It caught every 
 - Built and tested on x86-64 Linux only.
 
 [DESIGN.md](DESIGN.md) explains how it works.
+
+## License
+
+[MIT](LICENSE)
